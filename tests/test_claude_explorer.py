@@ -1,0 +1,229 @@
+"""Tests for claude_explorer. Run with `python -m pytest tests/` or `python -m unittest`."""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import claude_explorer as ce  # noqa: E402
+
+SID = '11111111-2222-3333-4444-555555555555'
+CWD = r'C:\repos\my-app' if os.name == 'nt' else '/home/me/repos/my-app'
+
+
+def rec(**kw):
+    base = {'sessionId': SID, 'cwd': CWD, 'gitBranch': 'main', 'version': '2.1.0',
+            'userType': 'external', 'entrypoint': 'claude-desktop'}
+    base.update(kw)
+    return base
+
+
+def write_jsonl(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False) + '\n')
+        f.write('not json\n')  # malformed lines must be skipped
+
+
+def usage(inp, out, cr=0, cw=0):
+    return {'input_tokens': inp, 'output_tokens': out,
+            'cache_read_input_tokens': cr, 'cache_creation_input_tokens': cw}
+
+
+def make_fixture(root):
+    claude = root / '.claude'
+    desktop = root / 'desktop'
+    proj = claude / 'projects' / ce.encode_project_key(CWD)
+    records = [
+        {'type': 'custom-title', 'customTitle': 'Transcript title', 'sessionId': SID},
+        rec(type='user', uuid='u1', timestamp='2026-10-01T10:00:00.000Z',
+            message={'role': 'user', 'content': 'Привет — Բարև — 你好, please fix the bug'}),
+        rec(type='user', uuid='m1', isMeta=True, timestamp='2026-10-01T10:00:00.500Z',
+            message={'role': 'user', 'content': 'Caveat: meta message'}),
+        # one API response streamed as two records with the same message id
+        rec(type='assistant', uuid='a1', timestamp='2026-10-01T10:00:01.000Z',
+            message={'id': 'msg_1', 'role': 'assistant', 'model': 'claude-opus-5',
+                     'content': [{'type': 'thinking', 'thinking': 'Let me look'}], 'usage': usage(10, 5, 100, 20)}),
+        rec(type='assistant', uuid='a2', timestamp='2026-10-01T10:00:02.000Z',
+            message={'id': 'msg_1', 'role': 'assistant', 'model': 'claude-opus-5',
+                     'content': [{'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'ls'}}],
+                     'usage': usage(10, 50, 100, 20)}),
+        rec(type='user', uuid='r1', timestamp='2026-10-01T10:00:03.000Z',
+            message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'tu1', 'content': 'file.txt'}]}),
+        rec(type='assistant', uuid='a3', timestamp='2026-10-01T10:00:04.000Z',
+            message={'id': 'msg_2', 'role': 'assistant', 'model': 'claude-opus-5',
+                     'content': [{'type': 'tool_use', 'id': 'tu2', 'name': 'Agent',
+                                  'input': {'description': 'Explore', 'prompt': 'look around'}}],
+                     'usage': usage(1, 2)}),
+        rec(type='user', uuid='r2', timestamp='2026-10-01T10:00:09.000Z',
+            message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'tu2', 'content': 'done'}]}),
+        rec(type='user', uuid='c1', timestamp='2026-10-01T10:01:00.000Z',
+            message={'role': 'user', 'content': '<command-name>/review</command-name><command-args>now</command-args>'}),
+        rec(type='user', uuid='e1', timestamp='2026-10-01T10:01:01.000Z', origin={'kind': 'task-notification'},
+            message={'role': 'user', 'content': '<task-notification><summary>Agent done</summary></task-notification>'}),
+        rec(type='assistant', uuid='a4', timestamp='2026-10-01T10:02:00.000Z',
+            message={'id': 'msg_3', 'role': 'assistant', 'model': 'claude-sonnet-5',
+                     'content': [{'type': 'text', 'text': 'Fixed it.\n\nShould I also add tests?'}],
+                     'usage': usage(3, 7)}),
+    ]
+    write_jsonl(proj / (SID + '.jsonl'), records)
+    # subagent transcript linked to the Agent tool call
+    sub = proj / SID / 'subagents'
+    write_jsonl(sub / 'agent-abc123.jsonl', [
+        rec(type='user', uuid='s1', isSidechain=True, timestamp='2026-10-01T10:00:05.000Z',
+            message={'role': 'user', 'content': 'look around'}),
+        rec(type='assistant', uuid='s2', isSidechain=True, timestamp='2026-10-01T10:00:06.000Z',
+            message={'id': 'msg_s', 'role': 'assistant', 'model': 'claude-haiku-4-5',
+                     'content': [{'type': 'text', 'text': 'Found 3 files'}], 'usage': usage(4, 8)}),
+    ])
+    (sub / 'agent-abc123.meta.json').write_text(json.dumps(
+        {'agentType': 'Explore', 'description': 'Explore', 'toolUseId': 'tu2'}), encoding='utf-8')
+    # memory, tasks, settings
+    (proj / 'memory').mkdir()
+    (proj / 'memory' / 'MEMORY.md').write_text('- [Note](note.md) — Ünïcödé', encoding='utf-8')
+    tasks = claude / 'tasks' / SID
+    tasks.mkdir(parents=True)
+    (tasks / '1.json').write_text(json.dumps({'id': '1', 'subject': 'Write docs', 'status': 'pending'}), encoding='utf-8')
+    (tasks / '2.json').write_text(json.dumps({'id': '2', 'subject': 'Ship', 'status': 'completed'}), encoding='utf-8')
+    (claude / 'settings.json').write_text('{"model": "opus"}', encoding='utf-8')
+    (claude / 'CLAUDE.md').write_text('# Global rules', encoding='utf-8')
+    # desktop app metadata
+    meta_dir = desktop / 'claude-code-sessions' / 'acct' / 'org'
+    meta_dir.mkdir(parents=True)
+    (meta_dir / 'local_x.json').write_text(json.dumps({
+        'sessionId': 'local_x', 'cliSessionId': SID, 'title': 'Desktop title', 'isArchived': False,
+        'model': 'claude-opus-5', 'createdAt': 1790000000000, 'lastActivityAt': 1790000100000,
+        'postTurnSummary': {'status_category': 'blocked', 'status_detail': 'Waiting', 'needs_action': 'Approve the deploy'},
+        'backgroundTaskSuggestions': [{'id': 't1', 'title': 'Add CI', 'prompt': 'Set up CI'},
+                                      {'id': 't2', 'title': 'Started already', 'prompt': 'x'}],
+        'resolvedBackgroundTaskSuggestions': {'t2': 'started'},
+    }), encoding='utf-8')
+    (desktop / 'plan-usage-history.json').write_text(json.dumps(
+        {'version': 2, 'samples': [{'t': 1790000000000, 'u': {'fh': 10, 'sd': 40}}]}), encoding='utf-8')
+    return claude, desktop
+
+
+class ExplorerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.claude, self.desktop = make_fixture(self.tmp)
+        self.store = ce.Store(self.claude, self.desktop, use_cache=False)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_reads_utf8_regardless_of_locale(self):
+        items = ce.safe_read_jsonl(self.claude / 'projects' / ce.encode_project_key(CWD) / (SID + '.jsonl'))
+        self.assertTrue(any('Привет' in json.dumps(i, ensure_ascii=False) for i in items))
+
+    def test_index_summary(self):
+        idx = self.store.public_index()
+        self.assertEqual(len(idx['sessions']), 1)
+        s = idx['sessions'][0]
+        self.assertEqual(s['title'], 'Desktop title')           # desktop title wins
+        self.assertEqual(s['projectName'], 'my-app')            # from cwd, not the dashed dir name
+        self.assertEqual(s['prompts'], 2)                        # prompt + slash command; meta/events excluded
+        self.assertEqual(s['agents'], 1)
+        # msg_1 counted once using its last usage; subagent usage merged in
+        self.assertEqual(s['models']['claude-opus-5'], [11, 52, 100, 20])
+        self.assertEqual(s['models']['claude-haiku-4-5'], [4, 8, 0, 0])
+        self.assertEqual(s['needsAction'], 'Approve the deploy')
+        self.assertEqual([x['title'] for x in s['suggestions']], ['Add CI'])
+        self.assertIn('Should I also add tests?', s['lastQuestion'])
+        self.assertEqual(s['tools'].get('Bash'), 1)
+
+    def test_conversation_structure(self):
+        conv = self.store.conversation(SID)
+        kinds = [i['kind'] for i in conv['items']]
+        self.assertEqual(kinds, ['user', 'assistant', 'assistant', 'command', 'event', 'assistant'])
+        first = conv['items'][1]
+        self.assertEqual(first['uuids'], ['a1', 'a2'])          # merged by message id
+        tool = first['blocks'][1]
+        self.assertEqual((tool['name'], tool['result']), ('Bash', 'file.txt'))
+        agent = conv['items'][2]['blocks'][0]
+        self.assertEqual(agent['agentId'], 'abc123')
+        self.assertEqual(conv['items'][3]['text'], '/review now')
+
+    def test_subagent_and_path_safety(self):
+        sub = self.store.subagent(SID, 'abc123')
+        self.assertEqual(sub['meta']['agentType'], 'Explore')
+        self.assertEqual(sub['items'][-1]['blocks'][0]['text'], 'Found 3 files')
+        self.assertIsNone(self.store.subagent(SID, '../../etc'))
+        self.assertIsNone(self.store.conversation('../secret'))
+
+    def test_search(self):
+        r = self.store.search('ПРИВЕТ bug')
+        self.assertEqual(r['total'], 1)
+        self.assertEqual(r['results'][0]['hits'][0]['uuid'], 'u1')
+        self.assertEqual(self.store.search('file.txt')['total'], 0)
+        self.assertEqual(self.store.search('file.txt', include_tools=True)['total'], 1)
+
+    def test_misc(self):
+        m = self.store.misc()
+        self.assertEqual(m['settings'], {'model': 'opus'})
+        self.assertEqual(m['tasks'][0]['items'][0]['subject'], 'Write docs')
+        names = [d['name'] for d in m['memory']]
+        self.assertIn('CLAUDE.md', names)
+        self.assertIn('MEMORY.md', names)
+        self.assertEqual(m['planUsage'][0]['fh'], 10)
+
+    def test_index_cache_roundtrip(self):
+        cache = self.tmp / 'cache.json'
+        orig = ce.get_cache_path
+        ce.get_cache_path = lambda: cache
+        try:
+            ce.Store(self.claude, self.desktop).index()
+            self.assertTrue(cache.exists())
+            idx = ce.Store(self.claude, self.desktop).public_index()
+            self.assertEqual(idx['sessions'][0]['prompts'], 2)
+        finally:
+            ce.get_cache_path = orig
+
+    def test_static_export(self):
+        out = self.tmp / 'out.html'
+        ce.build_static(self.store, out)
+        html = out.read_text(encoding='utf-8')
+        self.assertIn('Привет', html)
+        self.assertNotIn('%%STATIC_DATA%%', html)
+        self.assertNotIn('</script><', html.split('window.__STATIC__ = ', 1)[1].split(';</script>', 1)[0])
+
+    def test_server_endpoints(self):
+        server = ce.ThreadingServer(('127.0.0.1', 0), ce.make_handler(self.store))
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = 'http://127.0.0.1:%d' % server.server_address[1]
+        try:
+            get = lambda p: json.loads(urllib.request.urlopen(base + p).read().decode('utf-8'))
+            self.assertEqual(len(get('/api/index')['sessions']), 1)
+            self.assertEqual(get('/api/session/' + SID)['id'], SID)
+            self.assertEqual(get('/api/search?q=bug')['total'], 1)
+            self.assertEqual(len(get('/api/prompts')), 2)
+            html = urllib.request.urlopen(base + '/').read().decode('utf-8')
+            self.assertIn('window.__STATIC__ = null', html)
+            req = urllib.request.Request(base + '/api/index', headers={'Host': 'evil.example.com'})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req)
+            self.assertEqual(cm.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_parse_ts_variants(self):
+        self.assertIsNotNone(ce.parse_ts('2026-10-01T10:00:00.1Z'))
+        self.assertIsNotNone(ce.parse_ts(1790000000000))
+        self.assertIsNone(ce.parse_ts('garbage'))
+
+    def test_project_root_collapses_worktrees(self):
+        self.assertEqual(ce.project_root(r'C:\repos\app\.claude\worktrees\brave-fox'), r'C:\repos\app')
+        self.assertEqual(ce.project_root('/repos/app/.claude/worktrees/x'), '/repos/app')
+
+
+if __name__ == '__main__':
+    unittest.main()

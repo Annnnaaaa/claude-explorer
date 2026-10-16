@@ -4,58 +4,28 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Claude Explorer is a Python CLI tool that generates an interactive HTML dashboard for exploring Claude Code session history stored in `~/.claude`. It reads session data, settings, plans, skills, and usage statistics, then outputs a self-contained HTML file with embedded JavaScript.
+Claude Explorer is a Python CLI tool (standard library only, Python 3.8+) that serves a local, desktop-app-like viewer for Claude Code data stored in `~/.claude` and the Claude desktop app's data directory. It can also export a self-contained static HTML file.
 
 ## Build & Run Commands
 
 ```bash
-# Run directly (no installation needed)
-./claude-explorer
-
-# Run with Python
-python claude_explorer.py
-
-# Run with verbose output
-./claude-explorer -v
-
-# Generate without opening browser
-./claude-explorer --no-open
-
-# Output raw JSON instead of HTML
-./claude-explorer --json > claude-data.json
-
-# Run tests
-python -m pytest tests/
+python claude_explorer.py              # serve on http://localhost:8765 and open the browser
+python claude_explorer.py --no-open -v # serve without opening a browser, log requests
+python claude_explorer.py --static     # export ~/claude-explorer.html
+python claude_explorer.py --json > claude-data.json
+python -m unittest discover -s tests   # or: python -m pytest tests/
 ```
 
 ## Architecture
 
-The codebase is a single-file Python script (`claude_explorer.py`) with these main components:
+Everything lives in `claude_explorer.py` (Homebrew installs only this file, so keep it single-file):
 
-1. **Data Extraction** (`extract_data`): Reads from `~/.claude` directory including:
-   - `settings.json`, `settings.local.json` - configuration
-   - `stats-cache.json` - usage statistics
-   - `history.jsonl` - command history
-   - `projects/` - session transcripts (JSONL files)
-   - `plans/` - implementation plans (Markdown)
-   - `skills/` - custom skills with SKILL.md files
-   - `todos/` - task lists (JSON)
-   - `plugins/` - installed plugins
+1. **Readers**: `iter_jsonl`, `safe_read_json`, `safe_read_text` always decode UTF-8 (the platform default codec silently truncated transcripts on Windows).
+2. **`summarize_transcript`**: one pass over a session JSONL producing the index entry: prompts, per-day/per-model token usage (deduplicated by API message id), tool counts, last recap/ask, pending AskUserQuestion, todos.
+3. **`build_conversation`**: normalizes a transcript for the session view: user / command / event / assistant items, with assistant records merged by message id and tool results attached to their tool_use blocks; subagents are linked through `subagents/agent-*.meta.json` `toolUseId`.
+4. **Desktop metadata** (`load_desktop_sessions`, `load_plan_usage`): titles, archive state, `postTurnSummary` status/needs_action, unresolved background-task suggestions, keyed by `cliSessionId`.
+5. **`Store`**: indexes `projects/*/*.jsonl` (+ subagents) with an mtime/size-keyed cache at `~/.cache/claude-explorer/index.json`, groups sessions by project root (worktrees collapse into their repo), and serves search from an in-memory corpus.
+6. **HTTP server** (`make_handler`, `serve`): `/`, `/api/index`, `/api/misc`, `/api/prompts`, `/api/search`, `/api/session/<id>`, `/api/session/<id>/agent/<agentId>`. Binds 127.0.0.1 and rejects non-localhost Host headers.
+7. **`HTML_TEMPLATE`**: the single-page app (vanilla JS, hash routing, SVG charts; Marked + DOMPurify from cdnjs). `window.__STATIC__` is `null` in server mode and holds all data in static exports, where `staticApi` stands in for the endpoints.
 
-2. **HTML Generation** (`get_html_template`, `build_html`): Embeds extracted data as JSON into a self-contained HTML template with:
-   - CSS styling (dark theme, KAYMO brand colors)
-   - JavaScript SPA for navigation between views
-   - Chart.js for activity visualization
-   - Marked.js for Markdown rendering
-
-3. **Session Parsing** (`parse_session`): Reads JSONL session files and extracts user/assistant messages with timestamps and tool calls.
-
-The `claude-explorer` executable is a symlink to `claude_explorer.py`.
-
-## Key Functions
-
-- `safe_read_json/safe_read_jsonl`: Error-tolerant file readers
-- `extract_message_content`: Handles various message content formats (string, list of text/tool_use)
-- `parse_session`: Converts JSONL session files to message objects
-- `extract_data`: Main data collection from ~/.claude
-- `build_html`: Template substitution with JSON data embedding
+The template is a Python raw string, so it must never contain three consecutive single quotes.

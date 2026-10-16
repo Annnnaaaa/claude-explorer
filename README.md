@@ -8,28 +8,16 @@ An interactive dashboard for exploring your [Claude Code](https://claude.ai/code
 
 ## Features
 
-### Dashboard
-Overview of usage statistics, activity charts, and token consumption.
+Claude Explorer runs a small local web server (Python standard library only, nothing to install) and gives you a desktop-app-like viewer for everything Claude Code has stored on your machine:
 
-![Dashboard](img/dashboard.png)
-
-### Session Explorer
-Browse and read full conversation history from all your projects.
-
-![Projects](img/projects.png)
-
-### Skills Browser
-Explore custom skills and their configurations.
-
-![Skills](img/skills.png)
-
-![Skill Detail](img/skill.png)
-
-### Other Features
-- **History Search** - Search and filter through your command history
-- **Plans Viewer** - View saved implementation plans with Markdown rendering
-- **Settings Inspector** - View your Claude Code configuration
-- **Plugins Overview** - See installed plugins and marketplaces
+- **Sessions**: every session in every project, grouped by date or project, with desktop app titles and archive state, a filter box, and a "show archived" toggle.
+- **Conversation view**: Markdown-rendered messages, collapsible tool calls with their inputs and results (diffs for edits, commands for shell calls), thinking blocks, images, chapters, and question cards. Subagent transcripts open from their Agent call.
+- **Open items**: everything waiting on you: sessions the desktop app marked as blocked, questions Claude asked that you never answered, unfinished task lists, and suggested follow-up sessions. Mark items done to hide them.
+- **Search**: full-text search across all conversations, optionally including tool calls and their output. Click a hit to jump to that exact message.
+- **Your prompts**: every prompt you sent, newest first, across all projects.
+- **Usage**: tokens per day, model and project (computed from transcripts, subagents included), plan-limit history from the desktop app, most used tools, and a weekday x hour heatmap.
+- **Projects**: per-project stats, sessions, open items, memory and CLAUDE.md files.
+- **Tasks, Plans, Memory, Skills, Settings**: `~/.claude/tasks`, plan files, global and per-project memory, skills/agents/plugin skills, and configuration.
 
 ## Installation
 
@@ -62,18 +50,12 @@ chmod +x claude-explorer
 
 ## Usage
 
-### Basic Usage
-
 ```bash
-# Generate and open the explorer in your browser
+# Start the viewer at http://localhost:8765 and open it in your browser
 claude-explorer
 ```
 
-This will:
-1. Read data from `~/.claude`
-2. Generate an interactive HTML dashboard
-3. Save it to `~/claude-explorer.html`
-4. Open it in your default browser
+Data is read live from disk: use **Refresh** in the sidebar (or switch back to the tab) to pick up new sessions. A small index cache in `~/.cache/claude-explorer/` makes restarts fast.
 
 ### Command Line Options
 
@@ -83,64 +65,35 @@ Usage: claude-explorer [OPTIONS]
 Options:
   -V, --version           Show version number
   -d, --claude-dir PATH   Path to Claude directory (default: ~/.claude)
-  -o, --output PATH       Output HTML file path (default: ~/claude-explorer.html)
-  --no-open               Generate without opening browser
-  --max-sessions N        Maximum sessions per project (default: 20)
-  --max-messages N        Maximum messages per session (default: 500)
-  -v, --verbose           Show detailed progress
-  --merge HTML_FILE [..]  Merge data from other claude-explorer.html files
-  --json                  Output raw JSON data instead of HTML
+  --desktop-dir PATH      Claude desktop app data dir (titles, archive state, plan usage)
+  --port N                Port for the local server (default: 8765, next free port is used)
+  --no-open               Do not open the browser
+  --no-cache              Do not read/write the index cache
+  --static                Export a self-contained HTML file instead of serving
+  -o, --output PATH       Static export path (implies --static; default: ~/claude-explorer.html)
+  --json                  Print the index and metadata as JSON
+  -v, --verbose           Show detailed progress (and request logs)
   -h, --help              Show this help message
 ```
 
-### Examples
-
-```bash
-# Generate explorer with verbose output
-claude-explorer -v
-
-# Save to a specific location
-claude-explorer -o ~/Desktop/my-claude-history.html
-
-# Generate without opening browser
-claude-explorer --no-open
-
-# Include more session history
-claude-explorer --max-sessions 50 --max-messages 1000
-
-# Export raw data as JSON
-claude-explorer --json > claude-data.json
-
-# Use a different Claude directory
-claude-explorer -d /path/to/other/.claude
-
-# Merge data from other explorer HTML files
-claude-explorer --merge ~/old-explorer.html
-
-# Merge multiple files into one dashboard
-claude-explorer --merge ~/backup1.html ~/backup2.html -o ~/merged.html
-```
+The static export embeds all conversations with tool output trimmed. Subagent transcripts are only available in server mode.
 
 ## What Data is Included?
 
-Claude Explorer reads the following from your `~/.claude` directory:
-
-| Data | Description |
+| Source | Used for |
 |------|-------------|
-| `settings.json` | Global Claude Code settings |
-| `settings.local.json` | Local/machine-specific settings |
-| `stats-cache.json` | Usage statistics (sessions, messages, tokens) |
-| `history.jsonl` | Command/message history |
-| `projects/` | Session transcripts organized by project |
-| `plans/` | Saved implementation plans (Markdown) |
-| `skills/` | Custom skills and their configurations |
-| `todos/` | Task lists from sessions |
-| `plugins/` | Installed plugins information |
+| `~/.claude/projects/<project>/<session>.jsonl` | Conversations, prompts, token usage, tool calls, open questions |
+| `~/.claude/projects/<project>/<session>/subagents/` | Subagent transcripts and their token usage |
+| `~/.claude/projects/<project>/memory/` | Per-project memory |
+| `~/.claude/tasks/`, `~/.claude/todos/` | Task lists |
+| `~/.claude/plans/`, `skills/`, `agents/`, `commands/`, `plugins/` | Plans, skills, plugins |
+| `~/.claude/CLAUDE.md`, `settings*.json`, `history.jsonl` | Global instructions and configuration |
+| Claude desktop app data (`%APPDATA%\Claude`, `~/Library/Application Support/Claude`, `~/.config/Claude`) | Session titles, archived flag, status / "needs action", suggested follow-ups, plan usage history |
 
 ## Privacy & Security
 
-- **Local only**: All data stays on your machine. The generated HTML file contains embedded data and works completely offline.
-- **No network requests**: The explorer makes no external API calls (Chart.js and Marked.js are loaded from CDN for rendering, but your data is never transmitted).
+- **Local only**: The server listens on 127.0.0.1 only, rejects requests for other host names, and never writes to `~/.claude`.
+- **No network requests with your data**: Marked and DOMPurify are loaded from cdnjs for Markdown rendering; your data is never transmitted.
 - **No tracking**: No analytics or telemetry of any kind.
 
 ## Requirements
@@ -158,8 +111,9 @@ cd claude-explorer
 # Run locally
 ./claude-explorer -v
 
-# Run tests
+# Run tests (pytest or the standard library runner)
 python -m pytest tests/
+python -m unittest discover -s tests
 ```
 
 ## Contributing
@@ -179,5 +133,4 @@ MIT License - see [LICENSE](LICENSE) for details.
 ## Acknowledgments
 
 - Built for use with [Claude Code](https://claude.ai/code) by Anthropic
-- Uses [Chart.js](https://www.chartjs.org/) for activity visualization
-- Uses [Marked](https://marked.js.org/) for Markdown rendering
+- Uses [Marked](https://marked.js.org/) and [DOMPurify](https://github.com/cure53/DOMPurify) for Markdown rendering
