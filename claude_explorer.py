@@ -8,12 +8,17 @@ much like the Claude desktop app does. Can also export a static HTML file.
 """
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import re
 import sys
 import threading
+import urllib.error
+import urllib.request
 import webbrowser
+from array import array
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1063,6 +1068,388 @@ class Store:
         }
 
 
+# --------------------------------------------------------------------------
+# Semantic search and "Ask your history" via a local Ollama server
+# --------------------------------------------------------------------------
+
+DEFAULT_EMBED_MODEL = 'embeddinggemma'
+DEFAULT_CHAT_MODEL = 'gemma3:4b'
+CHUNK_CHARS = 1500
+EMBED_BATCH = 32
+EMBED_HINTS = ('embed', 'bge-', 'bge:', 'minilm', 'e5-', 'gte-', 'arctic-embed', 'paraphrase-')
+
+try:  # optional speed-up for similarity search; everything works without it
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
+
+
+def default_ollama_url():
+    h = (os.environ.get('OLLAMA_HOST') or '127.0.0.1:11434').strip()
+    if not re.match(r'^https?://', h):
+        h = 'http://' + h
+    return h.replace('://0.0.0.0', '://127.0.0.1').rstrip('/')
+
+
+def is_embedding_model(name):
+    n = (name or '').lower()
+    return any(h in n for h in EMBED_HINTS)
+
+
+def match_model(wanted, installed):
+    """Find `wanted` ('gemma3:4b', 'embeddinggemma') among installed tags."""
+    if not wanted:
+        return None
+    for name in installed:
+        if name == wanted or name == wanted + ':latest' or name.split(':')[0] == wanted and ':' not in wanted:
+            return name
+    return None
+
+
+def embed_prefixes(model):
+    """(query prefix, document prefix) recommended for known embedding models."""
+    m = (model or '').lower()
+    if 'embeddinggemma' in m:
+        return 'task: search result | query: ', 'title: {title} | text: '
+    if 'nomic-embed' in m:
+        return 'search_query: ', 'search_document: '
+    if 'mxbai-embed' in m:
+        return 'Represent this sentence for searching relevant passages: ', ''
+    return '', ''
+
+
+def split_chunks(text, size=CHUNK_CHARS):
+    """Split text on paragraph boundaries into pieces of at most ~size chars."""
+    text = text.strip()
+    if len(text) <= size:
+        return [text] if text else []
+    out, cur = [], ''
+    for para in re.split(r'\n\s*\n', text):
+        while len(para) > size:
+            out.append(para[:size])
+            para = para[size:]
+        if cur and len(cur) + len(para) + 2 > size:
+            out.append(cur)
+            cur = para
+        else:
+            cur = (cur + '\n\n' + para) if cur else para
+    if cur.strip():
+        out.append(cur)
+    return [c.strip() for c in out if c.strip()]
+
+
+def _normalize(vec):
+    n = math.sqrt(sum(x * x for x in vec)) or 1.0
+    return [x / n for x in vec]
+
+
+class Ollama:
+    """Minimal client for the Ollama REST API (stdlib only)."""
+
+    def __init__(self, base=None, timeout=900):
+        self.base = (base or default_ollama_url()).rstrip('/')
+        self.timeout = timeout
+        # Never route localhost model traffic through a system proxy
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _open(self, path, payload=None, timeout=None):
+        data = json.dumps(payload).encode('utf-8') if payload is not None else None
+        req = urllib.request.Request(self.base + path, data=data, headers={'Content-Type': 'application/json'})
+        try:
+            return self.opener.open(req, timeout=timeout or self.timeout)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode('utf-8', 'replace')
+            try:
+                detail = json.loads(detail).get('error') or detail
+            except ValueError:
+                pass
+            raise RuntimeError('Ollama: %s' % detail)
+
+    def models(self):
+        with self._open('/api/tags', timeout=3) as r:
+            return sorted(m.get('name') for m in json.loads(r.read().decode('utf-8')).get('models') or [] if m.get('name'))
+
+    def embed(self, model, texts):
+        with self._open('/api/embed', {'model': model, 'input': texts, 'truncate': True}) as r:
+            return json.loads(r.read().decode('utf-8'))['embeddings']
+
+    def chat_stream(self, model, messages, options=None):
+        payload = {'model': model, 'messages': messages, 'stream': True, 'options': options or {}}
+        with self._open('/api/chat', payload) as r:
+            for line in r:
+                line = line.strip()
+                if line:
+                    yield json.loads(line.decode('utf-8'))
+
+
+class SemanticIndex:
+    """Embeds your prompts and Claude's replies, then searches them by meaning.
+
+    Vectors live in ~/.cache/claude-explorer/semantic/<model>/ and are reused
+    across runs; only new or changed messages are embedded again.
+    """
+
+    def __init__(self, store, embed_model=None, chat_model=None, ollama_url=None, cache_dir=None):
+        self.store = store
+        self.ollama = Ollama(ollama_url)
+        self.embed_model = embed_model or DEFAULT_EMBED_MODEL
+        self.chat_model = chat_model or DEFAULT_CHAT_MODEL
+        self.cache_dir = Path(cache_dir) if cache_dir else get_cache_path().parent / 'semantic'
+        self.lock = threading.Lock()
+        self.meta, self.vecs, self.dim, self.loaded_model = [], array('f'), 0, None
+        self._matrix = None
+        self.progress = {'running': False, 'done': 0, 'total': 0, 'error': None, 'finishedAt': None}
+
+    # ---- models ----
+    def installed(self):
+        try:
+            return True, self.ollama.models()
+        except Exception:
+            return False, []
+
+    def resolve_embed(self, models):
+        return match_model(self.embed_model, models) or next((m for m in models if is_embedding_model(m)), None)
+
+    def resolve_chat(self, models, wanted=None):
+        if wanted and wanted in models and not is_embedding_model(wanted):
+            return wanted
+        return match_model(self.chat_model, models) or next((m for m in models if not is_embedding_model(m)), None)
+
+    # ---- storage ----
+    def _dir(self, model):
+        return self.cache_dir / re.sub(r'[^A-Za-z0-9._-]', '_', model)
+
+    def _load(self, model):
+        if self.loaded_model == model:
+            return
+        meta, vecs, dim = [], array('f'), 0
+        d = self._dir(model)
+        info = safe_read_json(d / 'meta.json')
+        if info.get('model') == model and info.get('dim'):
+            try:
+                with open(d / 'vectors.f32', 'rb') as f:
+                    vecs.frombytes(f.read())
+                if len(vecs) == len(info['chunks']) * info['dim']:
+                    meta, dim = info['chunks'], info['dim']
+                else:
+                    vecs = array('f')
+            except OSError:
+                vecs = array('f')
+        self._swap(model, meta, vecs, dim)
+
+    def _swap(self, model, meta, vecs, dim):
+        matrix = None
+        if _np is not None and dim and meta:
+            matrix = _np.frombuffer(vecs.tobytes(), dtype=_np.float32).reshape(len(meta), dim)
+        self.meta, self.vecs, self.dim, self.loaded_model, self._matrix = meta, vecs, dim, model, matrix
+
+    def _save(self, model, meta, vecs, dim):
+        d = self._dir(model)
+        d.mkdir(parents=True, exist_ok=True)
+        with open(d / 'vectors.f32.tmp', 'wb') as f:
+            vecs.tofile(f)
+        with open(d / 'meta.json.tmp', 'w', encoding='utf-8') as f:
+            json.dump({'model': model, 'dim': dim, 'chunks': meta}, f, ensure_ascii=False)
+        os.replace(d / 'vectors.f32.tmp', d / 'vectors.f32')
+        os.replace(d / 'meta.json.tmp', d / 'meta.json')
+
+    # ---- status ----
+    def status(self):
+        ok, models = self.installed()
+        embed = self.resolve_embed(models) if ok else None
+        with self.lock:
+            if embed and not self.progress['running']:
+                self._load(embed)
+            chunks = len(self.meta) if embed and self.loaded_model == embed else 0
+        return {
+            'ollama': ok, 'ollamaUrl': self.ollama.base, 'models': models,
+            'chatModels': [m for m in models if not is_embedding_model(m)],
+            'embedModel': embed, 'chatModel': self.resolve_chat(models) if ok else None,
+            'defaultEmbedModel': self.embed_model, 'defaultChatModel': self.chat_model,
+            'chunks': chunks, 'numpy': _np is not None, **self.progress,
+        }
+
+    # ---- indexing ----
+    def collect_chunks(self):
+        idx = self.store._index or self.store.index()
+        chunks = []
+        for s in idx['sessions']:
+            path = self.store.paths.get(s['id'])
+            if not path:
+                continue
+            for uuid, role, ts, text in self.store._corpus_for(path, False):
+                if len(text.strip()) < 25:
+                    continue
+                for piece in split_chunks(text):
+                    h = hashlib.sha1((s['title'] + '\x00' + piece).encode('utf-8')).hexdigest()[:20]
+                    chunks.append({'h': h, 's': s['id'], 'u': uuid, 'r': role, 'ts': ts, 't': piece,
+                                   'title': s['title']})
+        return chunks
+
+    def start_build(self):
+        with self.lock:
+            if self.progress['running']:
+                return False
+            self.progress.update(running=True, done=0, total=0, error=None)
+        threading.Thread(target=self._build, daemon=True).start()
+        return True
+
+    def auto_update(self):
+        """At startup: refresh an existing index in the background."""
+        ok, models = self.installed()
+        model = self.resolve_embed(models) if ok else None
+        if model and (self._dir(model) / 'meta.json').exists():
+            self.start_build()
+
+    def _build(self):
+        try:
+            ok, models = self.installed()
+            if not ok:
+                raise RuntimeError('Ollama is not running at %s' % self.ollama.base)
+            model = self.resolve_embed(models)
+            if not model:
+                raise RuntimeError('No embedding model installed. Run: ollama pull %s' % self.embed_model)
+            with self.lock:
+                self._load(model)
+                old = {m['h']: i for i, m in enumerate(self.meta)}
+                old_vecs, dim = self.vecs, self.dim
+            chunks = self.collect_chunks()
+            meta, vecs, todo = [], array('f'), []
+            for c in chunks:
+                i = old.get(c['h'])
+                if i is not None and dim:
+                    meta.append(c)
+                    vecs.extend(old_vecs[i * dim:(i + 1) * dim])
+                else:
+                    todo.append(c)
+            self.progress['total'] = len(todo)
+            _, doc_prefix = embed_prefixes(model)
+            for b in range(0, len(todo), EMBED_BATCH):
+                batch = todo[b:b + EMBED_BATCH]
+                texts = [doc_prefix.replace('{title}', c['title'] or 'none') + c['t'] for c in batch]
+                for c, e in zip(batch, self.ollama.embed(model, texts)):
+                    e = _normalize(e)
+                    dim = dim or len(e)
+                    if len(e) != dim:
+                        raise RuntimeError('Embedding size changed; delete %s and rebuild' % self._dir(model))
+                    meta.append(c)
+                    vecs.extend(e)
+                self.progress['done'] += len(batch)
+                if (b // EMBED_BATCH) % 25 == 24:   # checkpoint so progress survives a restart
+                    with self.lock:
+                        self._save(model, meta, vecs, dim)
+                        self._swap(model, list(meta), array('f', vecs), dim)
+            with self.lock:
+                self._save(model, meta, vecs, dim)
+                self._swap(model, meta, vecs, dim)
+        except Exception as e:
+            self.progress['error'] = str(e)
+        finally:
+            self.progress['running'] = False
+            self.progress['finishedAt'] = datetime.now(timezone.utc).isoformat()
+
+    # ---- querying ----
+    def _top(self, query, k, project=None):
+        ok, models = self.installed()
+        model = self.resolve_embed(models) if ok else None
+        if not model:
+            raise RuntimeError('Semantic search needs Ollama with an embedding model (ollama pull %s)' % self.embed_model)
+        with self.lock:
+            self._load(model)
+            meta, vecs, dim, matrix = self.meta, self.vecs, self.dim, self._matrix
+        if not meta:
+            return []
+        q_prefix, _ = embed_prefixes(model)
+        q = _normalize(self.ollama.embed(model, [q_prefix + query])[0])
+        if len(q) != dim:
+            raise RuntimeError('Index was built with a different model; rebuild it')
+        if matrix is not None:
+            scores = (matrix @ _np.asarray(q, dtype=_np.float32)).tolist()
+        else:
+            import operator
+            mul = operator.mul
+            scores = [sum(map(mul, q, vecs[i * dim:(i + 1) * dim])) for i in range(len(meta))]
+        keys = None
+        if project:
+            keys = {s['id'] for s in (self.store._index or self.store.index())['sessions'] if s['projectKey'] == project}
+        words = [w for w in query.lower().split() if len(w) > 2]
+        ranked = []
+        for i, sc in enumerate(scores):
+            m = meta[i]
+            if keys is not None and m['s'] not in keys:
+                continue
+            low = m['t'].lower()
+            sc += 0.02 * sum(1 for w in words if w in low)   # small boost for literal matches
+            ranked.append((sc, i))
+        ranked.sort(reverse=True)
+        return [(sc, meta[i]) for sc, i in ranked[:k]]
+
+    def search(self, query, project=None, limit=60):
+        query = (query or '').strip()
+        if not query:
+            return {'query': query, 'results': [], 'total': 0}
+        idx = self.store._index or self.store.index()
+        by_id = {s['id']: s for s in idx['sessions']}
+        groups = {}
+        order = []
+        for sc, m in self._top(query, limit * 3, project):
+            g = groups.get(m['s'])
+            if g is None:
+                s = by_id.get(m['s'], {})
+                g = groups[m['s']] = {'sessionId': m['s'], 'title': s.get('title', m.get('title')),
+                                      'projectName': s.get('projectName', ''), 'lastActivity': s.get('lastActivity'),
+                                      'count': 0, 'score': sc, 'hits': []}
+                order.append(g)
+            g['count'] += 1
+            if len(g['hits']) < 5:
+                g['hits'].append({'uuid': m['u'], 'role': m['r'], 'ts': m['ts'], 'snippet': m['t'][:500],
+                                  'score': round(sc, 3)})
+        return {'query': query, 'results': order[:limit], 'total': sum(g['count'] for g in order), 'semantic': True}
+
+    def ask(self, question, model=None, project=None, k=8, max_context=7000):
+        """Yield NDJSON-able events: sources, then answer deltas, then done."""
+        ok, models = self.installed()
+        chat = self.resolve_chat(models, model) if ok else None
+        if not chat:
+            raise RuntimeError('No chat model installed. Run: ollama pull %s' % self.chat_model)
+        idx = self.store._index or self.store.index()
+        by_id = {s['id']: s for s in idx['sessions']}
+        sources, context, used = [], [], 0
+        for sc, m in self._top(question, k * 2, project):
+            if len(sources) >= k or used > max_context:
+                break
+            text = m['t'][:1600]
+            s = by_id.get(m['s'], {})
+            n = len(sources) + 1
+            when = (m['ts'] or '')[:10]
+            who = 'User' if m['r'] == 'user' else 'Claude'
+            context.append('[%d] Session "%s" (%s, %s) - %s wrote:\n%s' % (
+                n, s.get('title', ''), s.get('projectName', ''), when, who, text))
+            used += len(text)
+            sources.append({'n': n, 'sessionId': m['s'], 'uuid': m['u'], 'title': s.get('title', ''),
+                            'projectName': s.get('projectName', ''), 'ts': m['ts'], 'role': m['r'],
+                            'text': text[:400], 'score': round(sc, 3)})
+        yield {'sources': sources, 'model': chat}
+        if not sources:
+            yield {'delta': 'No indexed messages yet. Build the semantic index first.'}
+            yield {'done': True}
+            return
+        messages = [
+            {'role': 'system', 'content':
+                "You answer questions about the user's past conversations with Claude Code, an AI coding "
+                "assistant. Use only the numbered excerpts provided. Cite excerpts inline like [2]. If the "
+                "excerpts do not contain the answer, say so plainly. Be concise. Reply in the language of the question."},
+            {'role': 'user', 'content': 'Excerpts:\n\n' + '\n\n'.join(context) + '\n\nQuestion: ' + question},
+        ]
+        for part in self.ollama.chat_stream(chat, messages, {'temperature': 0.2, 'num_ctx': 8192}):
+            delta = (part.get('message') or {}).get('content')
+            if delta:
+                yield {'delta': delta}
+            if part.get('done'):
+                break
+        yield {'done': True}
+
+
 def extract_data(claude_dir, desktop_dir=None, verbose=False):
     """Collect index + misc data (used by --json and --static)."""
     store = Store(claude_dir, desktop_dir, verbose=verbose)
@@ -1080,7 +1467,7 @@ class ThreadingServer(ThreadingMixIn, HTTPServer):
     allow_reuse_address = False
 
 
-def make_handler(store):
+def make_handler(store, semantic=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'ClaudeExplorer/' + VERSION
 
@@ -1101,10 +1488,65 @@ def make_handler(store):
             self._send(code, json.dumps(obj, ensure_ascii=False).encode('utf-8'),
                        'application/json; charset=utf-8')
 
-        def do_GET(self):
+        def _local_host(self):
             # Only answer requests addressed to localhost (blocks DNS rebinding)
             host = (self.headers.get('Host') or '').rsplit(':', 1)[0].strip('[]').lower()
-            if host not in ('localhost', '127.0.0.1', '::1'):
+            return host in ('localhost', '127.0.0.1', '::1')
+
+        def _semantic(self):
+            if semantic is None:
+                raise RuntimeError('Semantic search is not enabled on this server')
+            return semantic
+
+        def do_POST(self):
+            # JSON-only + same-origin: a page on another site cannot trigger these
+            origin = self.headers.get('Origin')
+            if (not self._local_host() or
+                    not (self.headers.get('Content-Type') or '').startswith('application/json') or
+                    (origin and urlparse(origin).hostname not in ('localhost', '127.0.0.1', '::1'))):
+                return self._send(403, b'Forbidden', 'text/plain')
+            try:
+                length = min(int(self.headers.get('Content-Length') or 0), 65536)
+                body = json.loads(self.rfile.read(length).decode('utf-8') or '{}') if length else {}
+                p = urlparse(self.path).path
+                if p == '/api/semantic/index':
+                    return self._json({'started': self._semantic().start_build()})
+                if p == '/api/ask':
+                    question = (body.get('question') or '').strip()[:2000]
+                    if not question:
+                        return self._json({'error': 'Empty question'}, 400)
+                    events = self._semantic().ask(question, model=body.get('model') or None,
+                                                  project=body.get('project') or None)
+                    first = next(events)   # surface setup errors as a normal JSON error
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.end_headers()
+                    self.close_connection = True
+                    try:
+                        for ev in (first,):
+                            self.wfile.write((json.dumps(ev, ensure_ascii=False) + '\n').encode('utf-8'))
+                        self.wfile.flush()
+                        for ev in events:
+                            self.wfile.write((json.dumps(ev, ensure_ascii=False) + '\n').encode('utf-8'))
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    except Exception as e:
+                        self.wfile.write((json.dumps({'error': str(e)}) + '\n').encode('utf-8'))
+                    return
+                return self._json({'error': 'Not found'}, 404)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                try:
+                    self._json({'error': str(e)}, 500)
+                except OSError:
+                    pass
+
+        def do_GET(self):
+            if not self._local_host():
                 return self._send(403, b'Forbidden', 'text/plain')
             url = urlparse(self.path)
             p = url.path
@@ -1122,6 +1564,10 @@ def make_handler(store):
                     return self._json(store.search(q.get('q', ''), include_tools=q.get('tools') == '1',
                                                    project=q.get('project') or None,
                                                    role=q.get('role') or None))
+                if p == '/api/semantic/status':
+                    return self._json(semantic.status() if semantic else {'ollama': False, 'disabled': True})
+                if p == '/api/semantic/search':
+                    return self._json(self._semantic().search(q.get('q', ''), project=q.get('project') or None))
                 m = re.match(r'^/api/session/([^/]+)/agent/([^/]+)$', p)
                 if m:
                     data = store.subagent(m.group(1), m.group(2))
@@ -1145,11 +1591,11 @@ def make_handler(store):
     return Handler
 
 
-def serve(store, host='127.0.0.1', port=8765, open_browser=True):
+def serve(store, host='127.0.0.1', port=8765, open_browser=True, semantic=None):
     server = None
     for candidate in ([port] if port == 0 else range(port, port + 20)):
         try:
-            server = ThreadingServer((host, candidate), make_handler(store))
+            server = ThreadingServer((host, candidate), make_handler(store, semantic))
             break
         except OSError:
             continue
@@ -1160,7 +1606,11 @@ def serve(store, host='127.0.0.1', port=8765, open_browser=True):
     print('Indexing %s ...' % store.claude_dir)
     idx = store.index()
     print('  %d sessions in %d projects' % (len(idx['sessions']), len(idx['projects'])))
-    threading.Thread(target=store.warm_search, daemon=True).start()
+    def warm():
+        store.warm_search()
+        if semantic:
+            semantic.auto_update()
+    threading.Thread(target=warm, daemon=True).start()
     print('Claude Explorer running at %s  (Ctrl+C to stop)' % url)
     if open_browser:
         threading.Timer(0.3, lambda: webbrowser.open(url)).start()
@@ -1238,6 +1688,12 @@ Examples:
     parser.add_argument('-o', '--output', type=Path, default=None,
                         help='Static export path (implies --static; default: ~/claude-explorer.html)')
     parser.add_argument('--json', action='store_true', help='Print the index and metadata as JSON')
+    parser.add_argument('--ollama-url', default=None,
+                        help='Ollama server for semantic search / Ask (default: $OLLAMA_HOST or http://127.0.0.1:11434)')
+    parser.add_argument('--embed-model', default=DEFAULT_EMBED_MODEL,
+                        help='Ollama embedding model (default: %s)' % DEFAULT_EMBED_MODEL)
+    parser.add_argument('--chat-model', default=DEFAULT_CHAT_MODEL,
+                        help='Ollama chat model for Ask (default: %s)' % DEFAULT_CHAT_MODEL)
     parser.add_argument('-v', '--verbose', action='store_true', help='Show detailed progress')
     args = parser.parse_args(argv)
 
@@ -1260,7 +1716,8 @@ Examples:
             webbrowser.open(out.resolve().as_uri())
         return
 
-    serve(store, port=args.port, open_browser=not args.no_open)
+    semantic = SemanticIndex(store, args.embed_model, args.chat_model, args.ollama_url)
+    serve(store, port=args.port, open_browser=not args.no_open, semantic=semantic)
 
 
 def get_html_template():
@@ -1274,8 +1731,8 @@ HTML_TEMPLATE = r'''<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Claude Explorer</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/18.0.14/lib/marked.umd.min.js" integrity="sha512-trN9mtGYvoySPVI909KTnwbJI9AkKPydRCV/qAsUG1+q39hhpKltEag9b5JpdjeIZn5i8IH62hHRFdbKwMFh9w==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.4.16/purify.min.js" integrity="sha512-flQmhkXNRQ3iUfvtdCobtpMjCb6kE+zLnTiAulAQJ3WykVfy84JvCMOo6vhwWXHTXjR25h9Zj+LyGFRWKjRoag==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
 :root {
   --bg: #1f1e1d; --bg2: #262624; --bg3: #30302e; --panel: #2a2927; --border: #3b3a37; --border2: #4a4945;
@@ -1539,6 +1996,23 @@ pre.code.add { border-left: 3px solid var(--green); }
 #lightbox img { max-width: 94vw; max-height: 94vh; border-radius: 8px; }
 #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 7px 14px; border-radius: 8px; font-size: 13px; display: none; z-index: 300; }
 .back-btn { display: none; }
+[hidden] { display: none !important; }
+.setup { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+.setup-step { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; }
+.setup-step .sdot { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--border2); flex-shrink: 0; display: grid; place-items: center; margin-top: 1px; }
+.setup-step.ok .sdot { background: var(--green); border-color: var(--green); color: #fff; }
+.setup code { font-family: var(--mono); font-size: 12px; background: var(--bg3); padding: 2px 6px; border-radius: 5px; }
+.sem-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--faint); margin: 10px 0 0; }
+textarea.input { resize: vertical; min-height: 70px; line-height: 1.5; }
+.btn[disabled] { opacity: .5; cursor: default; }
+.answer { margin-top: 16px; }
+.answer .q { font-weight: 600; margin-bottom: 8px; }
+.answer .md a { color: var(--accent); text-decoration: none; font-weight: 500; }
+.srcs { margin-top: 14px; display: flex; flex-direction: column; gap: 6px; }
+.srcs a { display: flex; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12.5px; }
+.srcs a:hover { border-color: var(--border2); background: var(--bg2); }
+.srcs .n { font-weight: 600; color: var(--accent); flex-shrink: 0; }
+.srcs .t { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 @media (max-width: 1100px) {
   #rail { width: 58px; padding: 14px 8px; }
@@ -1617,7 +2091,7 @@ function hashStr(s) { let h = 0; s = String(s || ''); for (let i = 0; i < s.leng
 
 // ---------- markdown ----------
 if (window.DOMPurify) {
-  DOMPurify.addHook('afterSanitizeAttributes', n => { if (n.tagName === 'A') { n.setAttribute('target', '_blank'); n.setAttribute('rel', 'noopener noreferrer'); } });
+  DOMPurify.addHook('afterSanitizeAttributes', n => { if (n.tagName === 'A' && !(n.getAttribute('href') || '').startsWith('#')) { n.setAttribute('target', '_blank'); n.setAttribute('rel', 'noopener noreferrer'); } });
 }
 function md(text) {
   if (!text) return '';
@@ -1634,6 +2108,7 @@ const IC = {
   open: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   prompts: '<path d="M4 6h16M4 12h10M4 18h7"/>',
+  ask: '<path d="M11 3l1.6 4.4L17 9l-4.4 1.6L11 15l-1.6-4.4L5 9l4.4-1.6z"/><path d="M18.5 14l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>',
   usage: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   projects: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   tasks: '<path d="m9 11 3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/>',
@@ -1674,6 +2149,7 @@ function staticApi(path) {
   if (p === '/api/misc') return STATIC.misc;
   if (p === '/api/prompts') return STATIC.prompts;
   if (p === '/api/search') return staticSearch(u.searchParams);
+  if (p.startsWith('/api/semantic/')) return {ollama: false, staticMode: true, models: [], chatModels: [], chunks: 0};
   if (/^\/api\/session\/[^/]+\/agent\//.test(p)) throw new Error('Subagent transcripts are only available when running the local server (claude-explorer without --static).');
   const m = p.match(/^\/api\/session\/([^/]+)$/);
   if (m) { const c = STATIC.sessions[m[1]]; if (!c) throw new Error('Session not included in this export'); return c; }
@@ -1771,7 +2247,7 @@ function openCount() {
 
 // ---------- shell ----------
 const VIEWS = [
-  ['overview', 'Overview'], ['sessions', 'Sessions'], ['open', 'Open items'], ['search', 'Search'], ['prompts', 'Your prompts'],
+  ['overview', 'Overview'], ['sessions', 'Sessions'], ['open', 'Open items'], ['search', 'Search'], ['ask', 'Ask'], ['prompts', 'Your prompts'],
   ['usage', 'Usage'], ['projects', 'Projects'], '-', ['tasks', 'Tasks'], ['plans', 'Plans'], ['memory', 'Memory'], ['skills', 'Skills'], ['settings', 'Settings'],
 ];
 function renderRail(view) {
@@ -1821,7 +2297,7 @@ async function route() {
   side.hidden = view !== 'sessions';
   if (view === 'sessions') renderSide(parts[1]);
   if (view !== 'sessions' || !parts[1]) { main.scrollTop = 0; main.dataset.view = ''; }
-  const V = {overview: viewOverview, sessions: viewSessions, open: viewOpen, search: viewSearch, prompts: viewPrompts, usage: viewUsage,
+  const V = {overview: viewOverview, sessions: viewSessions, open: viewOpen, search: viewSearch, ask: viewAsk, prompts: viewPrompts, usage: viewUsage,
              projects: viewProjects, tasks: viewTasks, plans: viewPlans, memory: viewMemory, skills: viewSkills, settings: viewSettings};
   try { await (V[view] || viewOverview)(main, parts, q, seq); }
   catch (e) { console.error(e); if (seq === routeSeq) main.innerHTML = '<div class="err-box">' + esc(e.message) + '</div>'; }
@@ -2270,28 +2746,171 @@ async function viewOpen(main) {
 }
 
 // ---------- search ----------
+function renderSearchResults(r, words) {
+  const hl = t => { let h = esc(t); for (const w of words) { const re = new RegExp('(' + esc(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi'); h = h.replace(re, '<mark>$1</mark>'); } return h; };
+  return '<div class="small faint" style="margin-bottom:10px">' + (r.semantic ? 'Closest ' + fmtNum(r.total) + ' passages in ' + fmtNum(r.results.length) + ' sessions, best match first' : fmtNum(r.total) + ' matches in ' + fmtNum(r.results.length) + ' sessions') + '</div>' +
+    (r.results.map(g => '<div class="card" style="padding:0;margin-bottom:12px"><div style="padding:12px 14px 6px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><a href="#/sessions/' + attr(g.sessionId) + '" style="font-weight:500">' + esc(g.title) + '</a><span class="small faint">' + esc(g.projectName) + ' · ' + relTime(g.lastActivity) + ' · ' + g.count + (r.semantic ? ' passage' : ' match') + (g.count === 1 ? '' : (r.semantic ? 's' : 'es')) + '</span></div>' +
+      g.hits.map(h => '<a class="oi" style="display:flex" href="#/sessions/' + attr(g.sessionId) + '?m=' + encodeURIComponent(h.uuid || '') + '"><span class="badge ' + (h.role === 'user' ? 'accent' : h.role === 'assistant' ? 'blue' : '') + '" style="flex-shrink:0;margin-top:2px;align-self:flex-start">' + esc(h.role === 'user' ? 'You' : h.role === 'assistant' ? 'Claude' : toolDisplayName(h.role.slice(5))) + '</span><div class="body"><div class="text clamp small">' + hl(h.snippet) + '</div><div class="src">' + fmtDate(h.ts) + (h.score != null ? '<span>·</span><span title="Similarity">' + Math.round(h.score * 100) + '% match</span>' : '') + '</div></div></a>').join('') +
+      (g.count > g.hits.length ? '<div class="small faint" style="padding:6px 14px 10px">+' + (g.count - g.hits.length) + ' more in this session</div>' : '') + '</div>').join('') || '<div class="empty">No matches</div>');
+}
 async function viewSearch(main, parts, q) {
   const query = q.get('q') || '', tools = q.get('tools') === '1', project = q.get('project') || '', role = q.get('role') || '';
-  main.innerHTML = '<div class="page narrow"><div class="page-head"><div><h1>Search</h1><div class="sub">Full-text search across every message in every session. All words must match.</div></div></div>' +
-    '<form id="sForm" class="toolbar" style="margin-bottom:8px"><input class="input" id="searchInput" style="flex:1;min-width:220px" placeholder="Search conversations…" value="' + attr(query) + '" autocomplete="off">' +
+  const mode = q.get('mode') || pref('searchMode', 'keyword');
+  const sem = mode === 'semantic';
+  main.innerHTML = '<div class="page narrow"><div class="page-head"><div><h1>Search</h1><div class="sub">' +
+    (sem ? 'Finds messages by meaning, even when the wording differs. Runs on a local model through Ollama.' : 'Full-text search across every message in every session. All words must match.') + '</div></div>' +
+    '<div class="seg" id="sMode"><button data-m="keyword" class="' + (sem ? '' : 'on') + '">Keyword</button><button data-m="semantic" class="' + (sem ? 'on' : '') + '">Semantic</button></div></div>' +
+    '<div id="semSetup"></div>' +
+    '<form id="sForm" class="toolbar" style="margin-bottom:8px"><input class="input" id="searchInput" style="flex:1;min-width:220px" placeholder="' + (sem ? 'Describe what you are looking for…' : 'Search conversations…') + '" value="' + attr(query) + '" autocomplete="off">' +
     '<button class="btn primary" type="submit">Search</button></form><div class="toolbar">' +
     '<select class="input" id="sProject"><option value="">All projects</option>' + state.index.projects.map(p => '<option value="' + attr(p.key) + '"' + (p.key === project ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('') + '</select>' +
-    '<select class="input" id="sRole"><option value="">Everyone</option><option value="user"' + (role === 'user' ? ' selected' : '') + '>Only my messages</option><option value="assistant"' + (role === 'assistant' ? ' selected' : '') + '>Only Claude</option></select>' +
-    '<label class="chk"><input type="checkbox" id="sTools"' + (tools ? ' checked' : '') + '> Include tool calls &amp; outputs</label></div><div id="sRes" style="margin-top:16px"></div></div>';
-  const go = () => { const p = new URLSearchParams(); const v = $('#searchInput').value.trim(); if (v) p.set('q', v); if ($('#sTools').checked) p.set('tools', '1'); if ($('#sProject').value) p.set('project', $('#sProject').value); if ($('#sRole').value) p.set('role', $('#sRole').value); location.hash = '#/search?' + p.toString(); };
+    (sem ? '' : '<select class="input" id="sRole"><option value="">Everyone</option><option value="user"' + (role === 'user' ? ' selected' : '') + '>Only my messages</option><option value="assistant"' + (role === 'assistant' ? ' selected' : '') + '>Only Claude</option></select>' +
+    '<label class="chk"><input type="checkbox" id="sTools"' + (tools ? ' checked' : '') + '> Include tool calls &amp; outputs</label>') + '</div><div id="sRes" style="margin-top:16px"></div></div>';
+  const go = m => {
+    const p = new URLSearchParams(); const v = $('#searchInput').value.trim(); if (v) p.set('q', v);
+    const md_ = m || mode; if (md_ === 'semantic') p.set('mode', 'semantic');
+    if (md_ !== 'semantic') { if ($('#sTools') && $('#sTools').checked) p.set('tools', '1'); if ($('#sRole') && $('#sRole').value) p.set('role', $('#sRole').value); }
+    if ($('#sProject').value) p.set('project', $('#sProject').value);
+    location.hash = '#/search?' + p.toString();
+  };
   $('#sForm').onsubmit = e => { e.preventDefault(); go(); };
-  ['sProject', 'sRole', 'sTools'].forEach(id => $('#' + id).onchange = go);
+  ['sProject', 'sRole', 'sTools'].forEach(id => { const el = $('#' + id); if (el) el.onchange = () => go(); });
+  $$('#sMode button').forEach(b => b.onclick = () => { setPref('searchMode', b.dataset.m); go(b.dataset.m); });
   const inp = $('#searchInput'); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
-  if (!query) { $('#sRes').innerHTML = '<div class="empty">Type a word or phrase and press Enter</div>'; return; }
-  $('#sRes').innerHTML = '<div class="loading">Searching… (the first search builds an index and can take a few seconds)</div>';
-  const p = new URLSearchParams({q: query}); if (tools) p.set('tools', '1'); if (project) p.set('project', project); if (role) p.set('role', role);
-  const r = await api('/api/search?' + p.toString());
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const hl = t => { let h = esc(t); for (const w of words) { const re = new RegExp('(' + esc(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi'); h = h.replace(re, '<mark>$1</mark>'); } return h; };
-  $('#sRes').innerHTML = '<div class="small faint" style="margin-bottom:10px">' + fmtNum(r.total) + ' matches in ' + fmtNum(r.results.length) + ' sessions</div>' +
-    (r.results.map(g => '<div class="card" style="padding:0;margin-bottom:12px"><div style="padding:12px 14px 6px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><a href="#/sessions/' + attr(g.sessionId) + '" style="font-weight:500">' + esc(g.title) + '</a><span class="small faint">' + esc(g.projectName) + ' · ' + relTime(g.lastActivity) + ' · ' + g.count + ' match' + (g.count === 1 ? '' : 'es') + '</span></div>' +
-      g.hits.map(h => '<a class="oi" style="display:flex" href="#/sessions/' + attr(g.sessionId) + '?m=' + encodeURIComponent(h.uuid || '') + '"><span class="badge ' + (h.role === 'user' ? 'accent' : h.role === 'assistant' ? 'blue' : '') + '" style="flex-shrink:0;margin-top:2px;align-self:flex-start">' + esc(h.role === 'user' ? 'You' : h.role === 'assistant' ? 'Claude' : toolDisplayName(h.role.slice(5))) + '</span><div class="body"><div class="text clamp small">' + hl(h.snippet) + '</div><div class="src">' + fmtDate(h.ts) + '</div></div></a>').join('') +
-      (g.count > g.hits.length ? '<div class="small faint" style="padding:6px 14px 10px">+' + (g.count - g.hits.length) + ' more in this session</div>' : '') + '</div>').join('') || '<div class="empty">No matches</div>');
+  let st = null;
+  if (sem) {
+    st = await api('/api/semantic/status').catch(e => ({ollama: false, error: e.message, models: [], chatModels: []}));
+    renderSemanticSetup($('#semSetup'), st, false, () => route());
+  }
+  if (!query) { $('#sRes').innerHTML = '<div class="empty">' + (sem ? 'Try something like “where did we decide how to store auth tokens”' : 'Type a word or phrase and press Enter') + '</div>'; return; }
+  if (sem && !semanticReady(st)) { $('#sRes').innerHTML = ''; return; }
+  $('#sRes').innerHTML = '<div class="loading">Searching…' + (sem ? '' : ' (the first search builds an index and can take a few seconds)') + '</div>';
+  const p = new URLSearchParams({q: query}); if (project) p.set('project', project);
+  if (!sem) { if (tools) p.set('tools', '1'); if (role) p.set('role', role); }
+  let r;
+  try { r = await api((sem ? '/api/semantic/search?' : '/api/search?') + p.toString()); }
+  catch (e) { $('#sRes').innerHTML = '<div class="err-box" style="margin:0">' + esc(e.message) + '</div>'; return; }
+  $('#sRes').innerHTML = renderSearchResults(r, sem ? [] : query.toLowerCase().split(/\s+/).filter(Boolean));
+}
+
+// ---------- semantic setup (shared by Search and Ask) ----------
+function semanticReady(st) { return !!(st && st.ollama && st.embedModel && st.chunks > 0); }
+async function postJSON(path, body) {
+  const r = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+  let b = null; try { b = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error((b && b.error) || ('HTTP ' + r.status));
+  return b;
+}
+function renderSemanticSetup(el, st, needChat, onReady) {
+  if (!el) return;
+  if (st.staticMode) { el.innerHTML = '<div class="card setup"><div class="small muted">Semantic search and Ask need the live viewer: run <code>claude-explorer</code> without <code>--static</code>.</div></div>'; return; }
+  const ready = semanticReady(st) && (!needChat || st.chatModel);
+  const cmd = c => '<code>' + esc(c) + '</code> <button class="btn ghost" data-copy="' + attr(c) + '" title="Copy command" style="padding:2px 6px">' + icon('copy', 12) + '</button>';
+  const step = (ok, title, body) => '<div class="setup-step' + (ok ? ' ok' : '') + '"><span class="sdot">' + (ok ? icon('check', 11) : '') + '</span><div style="min-width:0"><div style="font-weight:500">' + title + '</div>' + (body ? '<div class="small muted" style="margin-top:2px">' + body + '</div>' : '') + '</div></div>';
+  const pct = st.total ? Math.round(100 * st.done / st.total) : 0;
+  const idxBody = st.running ? 'Embedding ' + fmtNum(st.done) + ' / ' + fmtNum(st.total) + ' passages… ' + pct + '%' + (st.chunks ? ' (search already works on ' + fmtNum(st.chunks) + ')' : '') + '<div class="meter"><div style="width:' + pct + '%"></div></div>'
+    : st.chunks ? fmtNum(st.chunks) + ' passages indexed' + (st.finishedAt ? ' · updated ' + relTime(st.finishedAt) : '') : 'Not built yet. The first build embeds all your prompts and Claude replies on this PC and can take several minutes on CPU; later updates only add new messages.';
+  if (ready && !st.running && !st.error) {
+    el.innerHTML = '<div class="sem-line">' + icon('check', 12) + '<span>' + fmtNum(st.chunks) + ' passages · ' + esc(st.embedModel) + (needChat ? ' · answers by ' + esc(st.chatModel) : '') + (st.finishedAt ? ' · updated ' + relTime(st.finishedAt) : '') + '</span><button class="btn ghost" id="semBuild" style="padding:2px 8px">Update index</button></div>';
+  } else {
+    el.innerHTML = '<div class="card setup"><h3>Set up local semantic search</h3>' +
+      step(st.ollama, 'Ollama is running', st.ollama ? esc(st.ollamaUrl) : 'Install Ollama from <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer" style="color:var(--blue)">ollama.com/download</a> and start it, then come back here.') +
+      step(!!st.embedModel, 'Embedding model', st.embedModel ? esc(st.embedModel) : cmd('ollama pull ' + (st.defaultEmbedModel || 'embeddinggemma')) + '<div>Small (~300 MB) and multilingual.</div>') +
+      (needChat ? step(!!st.chatModel, 'Chat model for answers', st.chatModel ? esc(st.chatModel) : cmd('ollama pull ' + (st.defaultChatModel || 'gemma3:4b')) + '<div>Any Ollama chat model works; smaller ones answer faster on CPU (e.g. gemma3:1b).</div>') : '') +
+      step(st.chunks > 0 && !st.running, 'Semantic index', idxBody + (st.error ? '<div style="color:var(--red);margin-top:4px">' + esc(st.error) + '</div>' : '')) +
+      '<div class="toolbar"><button class="btn' + (st.chunks ? '' : ' primary') + '" id="semBuild"' + (!st.embedModel || st.running ? ' disabled' : '') + '>' + (st.chunks ? 'Update index' : 'Build index') + '</button>' +
+      '<button class="btn ghost" id="semRecheck">' + icon('refresh', 13) + ' Check again</button></div></div>';
+  }
+  $$('[data-copy]', el).forEach(b => b.onclick = () => copy(b.dataset.copy, 'Command'));
+  const rc = $('#semRecheck', el); if (rc) rc.onclick = () => onReady();
+  const bb = $('#semBuild', el);
+  if (bb) bb.onclick = async () => { try { await postJSON('/api/semantic/index'); } catch (e) { toast(e.message); } pollSemantic(el, needChat, onReady); };
+  if (st.running) pollSemantic(el, needChat, onReady);
+}
+function pollSemantic(el, needChat, onReady) {
+  clearTimeout(state.semPoll);
+  const view = parseRoute().parts[0];
+  state.semPoll = setTimeout(async () => {
+    if (parseRoute().parts[0] !== view || !document.body.contains(el)) return;
+    const st = await api('/api/semantic/status').catch(() => null);
+    if (!st) return;
+    if (!st.running && semanticReady(st)) { onReady(); return; }
+    renderSemanticSetup(el, st, needChat, onReady);
+  }, 1500);
+}
+
+// ---------- ask ----------
+function askHistory() { return pref('askHistory', []); }
+function linkCitations(text, sources) {
+  return text.replace(/\[(\d+)\](?!\()/g, (m, n) => { const s = sources[+n - 1]; return s ? '[[' + n + ']](#/sessions/' + encodeURIComponent(s.sessionId) + '?m=' + encodeURIComponent(s.uuid || '') + ')' : m; });
+}
+function renderAnswer(entry) {
+  return '<div class="card answer"><div class="q">' + esc(entry.q) + '</div><div class="md" id="ansText">' + (entry.a ? md(linkCitations(entry.a, entry.sources || [])) : '<span class="faint">' + esc(entry.status || '') + '</span>') + '</div>' +
+    '<div class="small faint" style="margin-top:8px" id="ansMeta">' + (entry.model ? esc(entry.model) : '') + (entry.ts ? ' · ' + fmtDate(entry.ts) : '') + '</div>' +
+    ((entry.sources || []).length ? '<div class="tlabel" style="margin-top:14px">Sources</div><div class="srcs">' + entry.sources.map(s => '<a href="#/sessions/' + attr(s.sessionId) + '?m=' + encodeURIComponent(s.uuid || '') + '"><span class="n">[' + s.n + ']</span><div style="min-width:0"><div><b style="font-weight:500">' + esc(s.title) + '</b> <span class="faint">' + esc(s.projectName) + ' · ' + fmtDay(s.ts) + ' · ' + (s.role === 'user' ? 'You' : 'Claude') + '</span></div><div class="t">' + esc(s.text) + '</div></div></a>').join('') + '</div>' : '') + '</div>';
+}
+async function viewAsk(main) {
+  const o = pref('askOpts', {project: '', model: ''});
+  main.innerHTML = '<div class="page narrow"><div class="page-head"><div><h1>Ask your history</h1><div class="sub">A local model answers from your most relevant past messages, with links to the sources. Nothing leaves this computer.</div></div></div>' +
+    '<div id="semSetup"></div><form id="askForm"><textarea class="input" id="askQ" rows="3" placeholder="e.g. How did we fix the Docker restart problem on the hosting project?"></textarea>' +
+    '<div class="toolbar" style="margin-top:8px"><select class="input" id="askProj"><option value="">All projects</option>' + state.index.projects.map(p => '<option value="' + attr(p.key) + '"' + (p.key === o.project ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('') + '</select>' +
+    '<select class="input" id="askModel" title="Chat model"></select><span style="flex:1"></span><span class="small faint">Ctrl+Enter to ask</span><button class="btn" type="button" id="askStop" hidden>Stop</button><button class="btn primary" type="submit" id="askGo">Ask</button></div></form>' +
+    '<div id="askOut"></div><div id="askHist"></div></div>';
+  const st = await api('/api/semantic/status').catch(e => ({ollama: false, error: e.message, models: [], chatModels: []}));
+  renderSemanticSetup($('#semSetup'), st, true, () => viewAsk(main));
+  const ms = $('#askModel');
+  ms.innerHTML = (st.chatModels || []).map(m => '<option' + (m === (o.model || st.chatModel) ? ' selected' : '') + '>' + esc(m) + '</option>').join('') || '<option value="">No chat model</option>';
+  const drawHistory = () => {
+    const h = askHistory();
+    $('#askHist').innerHTML = h.length ? '<h2>Earlier questions</h2><div class="card" style="padding:0">' + h.map((e, i) => '<a class="oi" href="javascript:void 0" data-h="' + i + '"><div class="body"><div class="text clamp">' + esc(e.q) + '</div><div class="src">' + fmtDate(e.ts) + (e.model ? ' · ' + esc(e.model) : '') + '</div></div></a>').join('') + '</div>' : '';
+    $$('[data-h]', main).forEach(a => a.onclick = () => { $('#askOut').innerHTML = renderAnswer(askHistory()[+a.dataset.h]); main.scrollTo({top: 0}); });
+  };
+  drawHistory();
+  const q = $('#askQ');
+  q.onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('#askForm').requestSubmit(); } };
+  q.focus();
+  $('#askForm').onsubmit = async e => {
+    e.preventDefault();
+    const question = q.value.trim(); if (!question) return;
+    if (!semanticReady(st)) { toast('Finish the setup above first'); return; }
+    setPref('askOpts', {project: $('#askProj').value, model: ms.value});
+    const entry = {q: question, a: '', sources: [], model: ms.value, ts: new Date().toISOString(), status: 'Finding relevant messages…'};
+    const out = $('#askOut');
+    out.innerHTML = renderAnswer(entry);
+    const ctrl = new AbortController(); state.askCtrl = ctrl;
+    $('#askGo').disabled = true; $('#askStop').hidden = false;
+    $('#askStop').onclick = () => ctrl.abort();
+    let last = 0;
+    const paint = force => { if (!force && Date.now() - last < 120) return; last = Date.now(); const t = $('#ansText'); if (t) t.innerHTML = entry.a ? md(linkCitations(entry.a, entry.sources)) : '<span class="faint">' + esc(entry.status) + '</span>'; };
+    try {
+      const r = await fetch('/api/ask', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({question, model: ms.value, project: $('#askProj').value}), signal: ctrl.signal});
+      if (!r.ok) { let b = null; try { b = await r.json(); } catch (x) {} throw new Error((b && b.error) || ('HTTP ' + r.status)); }
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i); buf = buf.slice(i + 1);
+          if (!line.trim()) continue;
+          const ev = JSON.parse(line);
+          if (ev.error) throw new Error(ev.error);
+          if (ev.sources) { entry.sources = ev.sources; entry.model = ev.model; entry.status = 'Reading ' + ev.sources.length + ' passages with ' + ev.model + '… (on CPU the first words can take a while)'; out.innerHTML = renderAnswer(entry); }
+          if (ev.delta) { entry.a += ev.delta; paint(); }
+        }
+      }
+      paint(true);
+    } catch (err) {
+      if (err.name === 'AbortError') entry.a += (entry.a ? '\n\n' : '') + '*Stopped.*';
+      else entry.a += (entry.a ? '\n\n' : '') + '**Error:** ' + err.message;
+      paint(true);
+    } finally {
+      if ($('#askGo')) { $('#askGo').disabled = false; $('#askStop').hidden = true; }
+    }
+    if (entry.a) { const h = askHistory(); h.unshift({q: entry.q, a: entry.a, sources: entry.sources, model: entry.model, ts: entry.ts}); setPref('askHistory', h.slice(0, 20)); drawHistory(); }
+  };
 }
 
 // ---------- prompts ----------

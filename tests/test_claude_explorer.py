@@ -225,5 +225,149 @@ class ExplorerTests(unittest.TestCase):
         self.assertEqual(ce.project_root('/repos/app/.claude/worktrees/x'), '/repos/app')
 
 
+class FakeOllama:
+    """Tiny stand-in for the Ollama API: bag-of-words embeddings + a canned streamed chat."""
+
+    def __init__(self, models=('embeddinggemma:latest', 'gemma3:4b')):
+        import http.server
+        import re as _re
+        self.models = list(models)
+        self.embed_calls = 0
+        fake = self
+
+        def vec(text):
+            v = [0.0] * 64
+            for w in _re.findall(r'\w+', text.lower()):
+                v[sum(map(ord, w)) % 64] += 1.0
+            return v
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _out(self, obj, ctype='application/json'):
+                body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self._out({'models': [{'name': m} for m in fake.models]})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/api/embed':
+                    fake.embed_calls += 1
+                    self._out({'embeddings': [vec(t) for t in body['input']]})
+                elif self.path == '/api/chat':
+                    lines = [{'message': {'content': 'You fixed it '}}, {'message': {'content': 'in [1].'}}, {'done': True}]
+                    self._out(b''.join(json.dumps(x).encode() + b'\n' for x in lines), 'application/x-ndjson')
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        self.url = 'http://127.0.0.1:%d' % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class SemanticTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.claude, self.desktop = make_fixture(self.tmp)
+        self.store = ce.Store(self.claude, self.desktop, use_cache=False)
+        self.fake = FakeOllama()
+        self.sem = ce.SemanticIndex(self.store, ollama_url=self.fake.url, cache_dir=self.tmp / 'sem')
+
+    def tearDown(self):
+        self.fake.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def build(self):
+        self.assertTrue(self.sem.start_build())
+        for _ in range(200):
+            if not self.sem.progress['running']:
+                break
+            threading.Event().wait(0.02)
+        self.assertIsNone(self.sem.progress['error'])
+
+    def test_helpers(self):
+        self.assertEqual(ce.match_model('embeddinggemma', ['embeddinggemma:latest']), 'embeddinggemma:latest')
+        self.assertEqual(ce.match_model('gemma3:4b', ['gemma3:1b', 'gemma3:4b']), 'gemma3:4b')
+        self.assertIsNone(ce.match_model('gemma3:4b', ['gemma3:1b']))
+        self.assertTrue(ce.is_embedding_model('nomic-embed-text:latest'))
+        self.assertFalse(ce.is_embedding_model('gemma3:4b'))
+        chunks = ce.split_chunks(('para ' * 100 + '\n\n') * 10, size=1200)
+        self.assertTrue(all(len(c) <= 1200 for c in chunks) and len(chunks) > 1)
+
+    def test_status_without_ollama(self):
+        sem = ce.SemanticIndex(self.store, ollama_url='http://127.0.0.1:9', cache_dir=self.tmp / 'x')
+        st = sem.status()
+        self.assertFalse(st['ollama'])
+        self.assertEqual(st['chunks'], 0)
+        with self.assertRaises(RuntimeError):
+            sem.search('anything')
+
+    def test_build_search_and_incremental_reuse(self):
+        self.build()
+        st = self.sem.status()
+        self.assertEqual((st['embedModel'], st['chatModel']), ('embeddinggemma:latest', 'gemma3:4b'))
+        self.assertGreaterEqual(st['chunks'], 2)
+        r = self.sem.search('please fix bug')
+        self.assertEqual(r['results'][0]['hits'][0]['uuid'], 'u1')
+        # a fresh index object reuses stored vectors and embeds nothing new
+        calls = self.fake.embed_calls
+        sem2 = ce.SemanticIndex(self.store, ollama_url=self.fake.url, cache_dir=self.tmp / 'sem')
+        sem2.start_build()
+        for _ in range(200):
+            if not sem2.progress['running']:
+                break
+            threading.Event().wait(0.02)
+        self.assertEqual(sem2.progress['total'], 0)
+        self.assertEqual(self.fake.embed_calls, calls)
+
+    def test_ask_streams_sources_then_answer(self):
+        self.build()
+        events = list(self.sem.ask('how did we fix the bug?'))
+        self.assertIn('sources', events[0])
+        self.assertEqual(events[0]['model'], 'gemma3:4b')
+        self.assertEqual(''.join(e.get('delta', '') for e in events), 'You fixed it in [1].')
+        self.assertTrue(events[-1].get('done'))
+
+    def test_http_endpoints(self):
+        self.build()
+        server = ce.ThreadingServer(('127.0.0.1', 0), ce.make_handler(self.store, self.sem))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = 'http://127.0.0.1:%d' % server.server_address[1]
+        try:
+            st = json.loads(urllib.request.urlopen(base + '/api/semantic/status').read())
+            self.assertTrue(st['ollama'])
+            r = json.loads(urllib.request.urlopen(base + '/api/semantic/search?q=fix%20bug').read())
+            self.assertTrue(r['semantic'])
+            req = urllib.request.Request(base + '/api/ask', data=json.dumps({'question': 'fix?'}).encode(),
+                                         headers={'Content-Type': 'application/json'})
+            lines = [json.loads(l) for l in urllib.request.urlopen(req).read().decode().splitlines() if l.strip()]
+            self.assertIn('sources', lines[0])
+            self.assertTrue(lines[-1]['done'])
+            # cross-site style request (text/plain, foreign Origin) is refused
+            bad = urllib.request.Request(base + '/api/semantic/index', data=b'{}',
+                                         headers={'Content-Type': 'text/plain'})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(bad)
+            self.assertEqual(cm.exception.code, 403)
+            cm.exception.close()
+            bad = urllib.request.Request(base + '/api/semantic/index', data=b'{}',
+                                         headers={'Content-Type': 'application/json', 'Origin': 'https://evil.example'})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(bad)
+            cm.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -14,6 +14,7 @@ Claude Explorer runs a small local web server (Python standard library only, not
 - **Conversation view**: Markdown-rendered messages, collapsible tool calls with their inputs and results (diffs for edits, commands for shell calls), thinking blocks, images, chapters, and question cards. Subagent transcripts open from their Agent call.
 - **Open items**: everything waiting on you: sessions the desktop app marked as blocked, questions Claude asked that you never answered, unfinished task lists, and suggested follow-up sessions. Mark items done to hide them.
 - **Search**: full-text search across all conversations, optionally including tool calls and their output. Click a hit to jump to that exact message.
+- **Semantic search and Ask (optional, local)**: search by meaning instead of exact words, or ask a question and get an answer from a local model that cites your past messages. Runs through [Ollama](https://ollama.com) on your own machine, see [Semantic search](#semantic-search-and-ask).
 - **Your prompts**: every prompt you sent, newest first, across all projects.
 - **Usage**: tokens per day, model and project (computed from transcripts, subagents included), plan-limit history from the desktop app, most used tools, and a weekday x hour heatmap.
 - **Projects**: per-project stats, sessions, open items, memory and CLAUDE.md files.
@@ -72,11 +73,31 @@ Options:
   --static                Export a self-contained HTML file instead of serving
   -o, --output PATH       Static export path (implies --static; default: ~/claude-explorer.html)
   --json                  Print the index and metadata as JSON
+  --ollama-url URL        Ollama server (default: $OLLAMA_HOST or http://127.0.0.1:11434)
+  --embed-model NAME      Embedding model for semantic search (default: embeddinggemma)
+  --chat-model NAME       Chat model for Ask (default: gemma3:4b)
   -v, --verbose           Show detailed progress (and request logs)
   -h, --help              Show this help message
 ```
 
-The static export embeds all conversations with tool output trimmed. Subagent transcripts are only available in server mode.
+The static export embeds all conversations with tool output trimmed. Subagent transcripts, semantic search and Ask are only available in server mode.
+
+## Semantic search and Ask
+
+Both features are optional and run entirely on your computer.
+
+1. Install [Ollama](https://ollama.com/download) and start it.
+2. Pull an embedding model (about 300 MB, multilingual):
+   ```bash
+   ollama pull embeddinggemma
+   ```
+3. For **Ask**, also pull a chat model. `gemma3:4b` (about 3.3 GB) gives better answers; `gemma3:1b` (about 0.8 GB) is much faster on a CPU-only machine:
+   ```bash
+   ollama pull gemma3:4b
+   ```
+4. Open **Search → Semantic** (or **Ask**) and click **Build index**.
+
+The index covers your prompts and Claude's text replies (not tool output). It is stored in `~/.cache/claude-explorer/semantic/<model>/`. The first build can take several minutes without a GPU. After that, each start of the viewer only embeds new messages. Any Ollama embedding or chat model works: pass `--embed-model` / `--chat-model`, or pick the chat model in the Ask view. If `numpy` is installed it is used to speed up similarity search, but it is not required.
 
 ## What Data is Included?
 
@@ -93,7 +114,8 @@ The static export embeds all conversations with tool output trimmed. Subagent tr
 ## Privacy & Security
 
 - **Local only**: The server listens on 127.0.0.1 only, rejects requests for other host names, and never writes to `~/.claude`.
-- **No network requests with your data**: Marked and DOMPurify are loaded from cdnjs for Markdown rendering; your data is never transmitted.
+- **No network requests with your data**: Marked and DOMPurify are loaded from cdnjs (pinned versions with integrity hashes) for Markdown rendering; your data is never transmitted. Semantic search and Ask only talk to your local Ollama server.
+- **Keep your history**: Claude Code deletes transcripts older than `cleanupPeriodDays` (30 by default). To keep everything, set a large value in `~/.claude/settings.json`, e.g. `"cleanupPeriodDays": 99999`, and back up `~/.claude/projects`.
 - **No tracking**: No analytics or telemetry of any kind.
 
 ## Requirements
