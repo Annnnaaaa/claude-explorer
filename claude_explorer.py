@@ -1138,6 +1138,29 @@ def split_chunks(text, size=CHUNK_CHARS):
     return [c.strip() for c in out if c.strip()]
 
 
+def keyword_boosts(query, texts, weight=0.1):
+    """Per-text bonus in [0, weight] for containing the query's words.
+
+    Words are weighted by rarity, so "what" or "did" count for almost nothing
+    in any language, while a distinctive name counts for a lot. Long words match
+    on their first letters, which covers plurals and most word endings.
+    """
+    out = [0.0] * len(texts)
+    stems = {w if len(w) <= 6 else w[:6] for w in re.findall(r'\w+', query.lower()) if len(w) > 2}
+    found, total = [], 0.0
+    for stem in stems:
+        rx = re.compile(r'\b' + re.escape(stem))
+        hits = [i for i, t in enumerate(texts) if stem in t and rx.search(t)]
+        rarity = math.log((len(texts) + 1) / (len(hits) + 1))
+        total += rarity
+        found.append((rarity, hits))
+    if total:
+        for rarity, hits in found:
+            for i in hits:
+                out[i] += weight * rarity / total
+    return out
+
+
 def _normalize(vec):
     n = math.sqrt(sum(x * x for x in vec)) or 1.0
     return [x / n for x in vec]
@@ -1372,17 +1395,18 @@ class SemanticIndex:
         keys = None
         if project:
             keys = {s['id'] for s in (self.store._index or self.store.index())['sessions'] if s['projectKey'] == project}
-        words = [w for w in query.lower().split() if len(w) > 2]
-        ranked = []
-        for i, sc in enumerate(scores):
-            m = meta[i]
-            if keys is not None and m['s'] not in keys:
-                continue
-            low = m['t'].lower()
-            sc += 0.02 * sum(1 for w in words if w in low)   # small boost for literal matches
-            ranked.append((sc, i))
+        boosts = keyword_boosts(query, [(m['title'] + '\n' + m['t']).lower() for m in meta])
+        ranked = [(sc + boosts[i], i) for i, sc in enumerate(scores) if keys is None or meta[i]['s'] in keys]
         ranked.sort(reverse=True)
-        return [(sc, meta[i]) for sc, i in ranked[:k]]
+        out, seen = [], set()
+        for sc, i in ranked:
+            if meta[i]['t'] in seen:    # resumed or forked sessions repeat the same messages
+                continue
+            seen.add(meta[i]['t'])
+            out.append((sc, meta[i]))
+            if len(out) >= k:
+                break
+        return out
 
     def search(self, query, project=None, limit=60):
         query = (query or '').strip()
@@ -1406,7 +1430,7 @@ class SemanticIndex:
                                   'score': round(sc, 3)})
         return {'query': query, 'results': order[:limit], 'total': sum(g['count'] for g in order), 'semantic': True}
 
-    def ask(self, question, model=None, project=None, k=8, max_context=7000):
+    def ask(self, question, model=None, project=None, k=6, max_context=4500):
         """Yield NDJSON-able events: sources, then answer deltas, then done."""
         ok, models = self.installed()
         chat = self.resolve_chat(models, model) if ok else None
@@ -1416,9 +1440,9 @@ class SemanticIndex:
         by_id = {s['id']: s for s in idx['sessions']}
         sources, context, used = [], [], 0
         for sc, m in self._top(question, k * 2, project):
-            if len(sources) >= k or used > max_context:
+            if len(sources) >= k or used >= max_context:
                 break
-            text = m['t'][:1600]
+            text = m['t'][:max(300, max_context - used)]
             s = by_id.get(m['s'], {})
             n = len(sources) + 1
             when = (m['ts'] or '')[:10]
@@ -1436,10 +1460,14 @@ class SemanticIndex:
             return
         messages = [
             {'role': 'system', 'content':
-                "You answer questions about the user's past conversations with Claude Code, an AI coding "
-                "assistant. Use only the numbered excerpts provided. Cite excerpts inline like [2]. If the "
-                "excerpts do not contain the answer, say so plainly. Be concise. Reply in the language of the question."},
-            {'role': 'user', 'content': 'Excerpts:\n\n' + '\n\n'.join(context) + '\n\nQuestion: ' + question},
+                "You answer one question about the user's past conversations with Claude Code, an AI coding "
+                "assistant. You are given search results from those conversations. Some may be unrelated."},
+            {'role': 'user', 'content': 'Search results:\n\n' + '\n\n'.join(context) +
+                '\n\n---\nQuestion: ' + question + '\n\n'
+                'Answer that question in one to five sentences, using only the search results and citing them '
+                'like [2]. Ignore results that are about something else; do not summarize them. If no result '
+                'answers the question, or they are about a different subject or app than the one asked about, '
+                'say only that you could not find it in the sessions. Reply in the language of the question.'},
         ]
         for part in self.ollama.chat_stream(chat, messages, {'temperature': 0.2, 'num_ctx': 8192}):
             delta = (part.get('message') or {}).get('content')
@@ -2780,7 +2808,13 @@ async function viewSearch(main, parts, q) {
   let st = null;
   if (sem) {
     st = await api('/api/semantic/status').catch(e => ({ollama: false, error: e.message, models: [], chatModels: []}));
-    renderSemanticSetup($('#semSetup'), st, false, () => route());
+    const onReady = async () => {
+      const box = $('#searchInput');
+      if (!box || box.value.trim() === query) { route(); return; }
+      const now = await api('/api/semantic/status').catch(() => null);   // keep half-typed text
+      if (now) renderSemanticSetup($('#semSetup'), now, false, onReady);
+    };
+    renderSemanticSetup($('#semSetup'), st, false, onReady);
   }
   if (!query) { $('#sRes').innerHTML = '<div class="empty">' + (sem ? 'Try something like “where did we decide how to store auth tokens”' : 'Type a word or phrase and press Enter') + '</div>'; return; }
   if (sem && !semanticReady(st)) { $('#sRes').innerHTML = ''; return; }
@@ -2809,13 +2843,13 @@ function renderSemanticSetup(el, st, needChat, onReady) {
   const step = (ok, title, body) => '<div class="setup-step' + (ok ? ' ok' : '') + '"><span class="sdot">' + (ok ? icon('check', 11) : '') + '</span><div style="min-width:0"><div style="font-weight:500">' + title + '</div>' + (body ? '<div class="small muted" style="margin-top:2px">' + body + '</div>' : '') + '</div></div>';
   const pct = st.total ? Math.round(100 * st.done / st.total) : 0;
   const idxBody = st.running ? 'Embedding ' + fmtNum(st.done) + ' / ' + fmtNum(st.total) + ' passages… ' + pct + '%' + (st.chunks ? ' (search already works on ' + fmtNum(st.chunks) + ')' : '') + '<div class="meter"><div style="width:' + pct + '%"></div></div>'
-    : st.chunks ? fmtNum(st.chunks) + ' passages indexed' + (st.finishedAt ? ' · updated ' + relTime(st.finishedAt) : '') : 'Not built yet. The first build embeds all your prompts and Claude replies on this PC and can take several minutes on CPU; later updates only add new messages.';
+    : st.chunks ? fmtNum(st.chunks) + ' passages indexed' + (st.finishedAt ? ' · updated ' + relTime(st.finishedAt) : '') : 'Not built yet. The first build embeds all your prompts and Claude replies on this PC and can take an hour or more on CPU for a long history; later updates only add new messages.';
   if (ready && !st.running && !st.error) {
     el.innerHTML = '<div class="sem-line">' + icon('check', 12) + '<span>' + fmtNum(st.chunks) + ' passages · ' + esc(st.embedModel) + (needChat ? ' · answers by ' + esc(st.chatModel) : '') + (st.finishedAt ? ' · updated ' + relTime(st.finishedAt) : '') + '</span><button class="btn ghost" id="semBuild" style="padding:2px 8px">Update index</button></div>';
   } else {
     el.innerHTML = '<div class="card setup"><h3>Set up local semantic search</h3>' +
       step(st.ollama, 'Ollama is running', st.ollama ? esc(st.ollamaUrl) : 'Install Ollama from <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer" style="color:var(--blue)">ollama.com/download</a> and start it, then come back here.') +
-      step(!!st.embedModel, 'Embedding model', st.embedModel ? esc(st.embedModel) : cmd('ollama pull ' + (st.defaultEmbedModel || 'embeddinggemma')) + '<div>Small (~300 MB) and multilingual.</div>') +
+      step(!!st.embedModel, 'Embedding model', st.embedModel ? esc(st.embedModel) : cmd('ollama pull ' + (st.defaultEmbedModel || 'embeddinggemma')) + '<div>About 620 MB, multilingual.</div>') +
       (needChat ? step(!!st.chatModel, 'Chat model for answers', st.chatModel ? esc(st.chatModel) : cmd('ollama pull ' + (st.defaultChatModel || 'gemma3:4b')) + '<div>Any Ollama chat model works; smaller ones answer faster on CPU (e.g. gemma3:1b).</div>') : '') +
       step(st.chunks > 0 && !st.running, 'Semantic index', idxBody + (st.error ? '<div style="color:var(--red);margin-top:4px">' + esc(st.error) + '</div>' : '')) +
       '<div class="toolbar"><button class="btn' + (st.chunks ? '' : ' primary') + '" id="semBuild"' + (!st.embedModel || st.running ? ' disabled' : '') + '>' + (st.chunks ? 'Update index' : 'Build index') + '</button>' +
@@ -2856,11 +2890,20 @@ async function viewAsk(main) {
     '<div class="toolbar" style="margin-top:8px"><select class="input" id="askProj"><option value="">All projects</option>' + state.index.projects.map(p => '<option value="' + attr(p.key) + '"' + (p.key === o.project ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('') + '</select>' +
     '<select class="input" id="askModel" title="Chat model"></select><span style="flex:1"></span><span class="small faint">Ctrl+Enter to ask</span><button class="btn" type="button" id="askStop" hidden>Stop</button><button class="btn primary" type="submit" id="askGo">Ask</button></div></form>' +
     '<div id="askOut"></div><div id="askHist"></div></div>';
-  const st = await api('/api/semantic/status').catch(e => ({ollama: false, error: e.message, models: [], chatModels: []}));
-  renderSemanticSetup($('#semSetup'), st, true, () => viewAsk(main));
   const ms = $('#askModel');
-  ms.innerHTML = (st.chatModels || []).map(m => '<option' + (m === (o.model || st.chatModel) ? ' selected' : '') + '>' + esc(m) + '</option>').join('') || '<option value="">No chat model</option>';
+  let st;
+  // Also runs when an index update finishes, so it must leave the question and any running answer alone
+  const refreshSetup = async () => {
+    st = await api('/api/semantic/status').catch(e => ({ollama: false, error: e.message, models: [], chatModels: []}));
+    if (!document.body.contains(ms)) return;
+    renderSemanticSetup($('#semSetup'), st, true, refreshSetup);
+    const want = ms.value || o.model || st.chatModel;
+    ms.innerHTML = (st.chatModels || []).map(m => '<option' + (m === want ? ' selected' : '') + '>' + esc(m) + '</option>').join('') || '<option value="">No chat model</option>';
+  };
+  await refreshSetup();
+  if (!document.body.contains(ms)) return;
   const drawHistory = () => {
+    if (!document.body.contains(ms)) return;
     const h = askHistory();
     $('#askHist').innerHTML = h.length ? '<h2>Earlier questions</h2><div class="card" style="padding:0">' + h.map((e, i) => '<a class="oi" href="javascript:void 0" data-h="' + i + '"><div class="body"><div class="text clamp">' + esc(e.q) + '</div><div class="src">' + fmtDate(e.ts) + (e.model ? ' · ' + esc(e.model) : '') + '</div></div></a>').join('') + '</div>' : '';
     $$('[data-h]', main).forEach(a => a.onclick = () => { $('#askOut').innerHTML = renderAnswer(askHistory()[+a.dataset.h]); main.scrollTo({top: 0}); });

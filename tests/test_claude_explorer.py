@@ -303,6 +303,24 @@ class SemanticTests(unittest.TestCase):
         chunks = ce.split_chunks(('para ' * 100 + '\n\n') * 10, size=1200)
         self.assertTrue(all(len(c) <= 1200 for c in chunks) and len(chunks) > 1)
 
+    def test_keyword_boosts_favor_rare_words(self):
+        texts = ['what did we do for the build', 'what did we do for the tests', 'postgres it is', 'what did they say']
+        b = ce.keyword_boosts('What did we do about Postgres?', texts)
+        self.assertEqual(max(range(4), key=b.__getitem__), 2)
+        self.assertLessEqual(max(b), 0.1)
+        # punctuation is ignored, and only word starts match
+        b = ce.keyword_boosts('app?', ['the app works', 'happy path', 'none'])
+        self.assertGreater(b[0], 0)
+        self.assertEqual(b[1], 0)
+        self.assertEqual(ce.keyword_boosts('??', ['a']), [0.0])
+
+    def test_repeated_passages_are_returned_once(self):
+        self.build()
+        sem = self.sem
+        sem._swap(sem.loaded_model, sem.meta * 2, sem.vecs * 2, sem.dim)
+        texts = [m['t'] for _, m in sem._top('please fix bug', 50)]
+        self.assertEqual(len(texts), len(set(texts)))
+
     def test_status_without_ollama(self):
         sem = ce.SemanticIndex(self.store, ollama_url='http://127.0.0.1:9', cache_dir=self.tmp / 'x')
         st = sem.status()

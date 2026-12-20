@@ -87,7 +87,7 @@ The static export embeds all conversations with tool output trimmed. Subagent tr
 Both features are optional and run entirely on your computer.
 
 1. Install [Ollama](https://ollama.com/download) and start it.
-2. Pull an embedding model (about 300 MB, multilingual):
+2. Pull an embedding model (about 620 MB, multilingual):
    ```bash
    ollama pull embeddinggemma
    ```
@@ -97,7 +97,7 @@ Both features are optional and run entirely on your computer.
    ```
 4. Open **Search → Semantic** (or **Ask**) and click **Build index**.
 
-The index covers your prompts and Claude's text replies (not tool output). It is stored in `~/.cache/claude-explorer/semantic/<model>/`. The first build can take several minutes without a GPU. After that, each start of the viewer only embeds new messages. Any Ollama embedding or chat model works: pass `--embed-model` / `--chat-model`, or pick the chat model in the Ask view. If `numpy` is installed it is used to speed up similarity search, but it is not required.
+The index covers your prompts and Claude's text replies (not tool output). It is stored in `~/.cache/claude-explorer/semantic/<model>/`. Without a GPU, the first build can take an hour or more for a long history (about 85 minutes for 17,000 passages on an 8-thread CPU). After that, each start of the viewer only embeds new messages. Any Ollama embedding or chat model works: pass `--embed-model` / `--chat-model`, or pick the chat model in the Ask view. If `numpy` is installed it is used to speed up similarity search, but it is not required.
 
 ## What Data is Included?
 
