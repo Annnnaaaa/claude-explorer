@@ -15,6 +15,9 @@ import os
 import re
 import sys
 import threading
+import uuid
+import time
+import textwrap
 import urllib.error
 import urllib.request
 import webbrowser
@@ -27,7 +30,7 @@ from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlparse
 
 VERSION = "2.0.0"
-INDEX_CACHE_VERSION = 3
+INDEX_CACHE_VERSION = 5
 MAX_TOOL_TEXT = 20000          # chars kept per tool input/result string (server mode)
 MAX_STATIC_TOOL_TEXT = 2000    # chars kept per tool input/result string (static export)
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
@@ -68,6 +71,11 @@ def get_default_desktop_dir():
 def get_default_output():
     """Get default static export path."""
     return Path.home() / "claude-explorer.html"
+
+
+def get_checklist_path():
+    # Not in the cache folder: this file holds the user's own ticks and notes
+    return Path.home() / '.claude-explorer' / 'checklist.json'
 
 
 def get_cache_path():
@@ -308,6 +316,112 @@ def parse_session(path, max_messages=None, max_content_length=None):
 # Transcript summary (used for the index, usage stats and open items)
 # --------------------------------------------------------------------------
 
+# Headings under which Claude lists what is left. YOU addresses the user directly;
+# LEFT is neutral, so each item decides whether it reads like an instruction.
+_YOU_HEAD = re.compile(
+    r"what you(?:'ll| will)? (?:still )?(?:need|have|do\b)|\byou(?:'ll| will)? (?:still )?(?:need|have) to\b|for you to\b|left for you|\byours\b|"
+    r"(?:what(?:'s| is)|still|all|left) on you\b|on your (?:side|end)|your (?:turn|part|next steps?|steps?|move|to-?dos?)\b|only you can|"
+    r"waiting (?:on|for) you|you should do|^next steps?\b|setup you\b|before .*\byou (?:need|have) to|"
+    r"^(?:steps )?to (?:deploy|go live|finish|publish|ship|release|activate|launch|send|turn (?:it|this) on|make it work)\b|"
+    r"(?:вам|тебе|вы|ты) (?:нужно|надо|осталось|должн)|что (?:вам|тебе|нужно|надо) .*сделать|следующие шаги|за вами|за тобой|"
+    r"ձեզ մնում|քեզ մնում|դուք պետք|դու պետք|հաջորդ քայլ|ձեր քայլ|անելու համար|ուղարկելու համար|հրապարակելու համար|տեղադրելու համար", re.I)
+_BEFORE_HEAD = re.compile(r'^(?:\d+\.\s*)?(?:.{0,40}\b)?before (?:you|it|this|going|the first)\b', re.I)
+_LEFT_HEAD = re.compile(
+    r"\bstill (?:open|to do|left|missing|pending|not\b|needed|needs\b)|\bnot (?:yet )?(?:done|deployed|pushed|committed|tested|verified|merged|built|finished)\b|"
+    r"what(?:'s| is) (?:still )?(?:left|remaining|missing|open)|\bleft to do\b|^remaining\b|\bunfinished\b|^to-?dos?\b|^open (?:items|points|questions)|^follow-?ups?\b|"
+    r"осталось|не сделано|не проверено|մնացել է|մնում է|դեռ (?:չ|արված չ)|չի արվ", re.I)
+_NOT_HEAD = re.compile(r"^(?:done|why|how)\b|\bthis changes\b|\bknow(?:ing)?\b|\bdone by me\b|\bfixed\b|\bwhat i\b|\bi (?:did|changed|added|checked|tested)\b|\balready\b|\breproduce\b", re.I)
+_ACTION = re.compile(
+    r"^(?:then |first,? |also |optionally,? |please |next,? |finally,? |later:? )*(?:add|allow|apply|approve|ask|buy|call|change|check|choose|clean|click|commit|configure|confirm|connect|copy|"
+    r"create|decide|delete|deploy|disable|download|enable|export|fill|follow|generate|get|give|import|install|invite|log|look|make sure|mark|merge|move|open|pay|pick|"
+    r"point|publish|pull|push|put|read|rebuild|record|register|remove|rename|renew|replace|request|restart|restore|review|rotate|run|save|schedule|"
+    r"send|set|sign|start|submit|switch|tell|test|tick|try|turn|update|upload|verify|visit|wait|watch|write)\b", re.I)
+_HEADING = re.compile(r'^\s{0,3}(?:(#{1,6})\s+(.+?)|\*\*([^*]{3,110})\*\*(:?)(.{0,24})|([^\s|`>][^|`]{2,100}:))\s*$')
+_LIST_ITEM = re.compile(r'^(\s*)(?:[-*+]|(\d+)[.)])\s+(\S.*)$')
+MAX_HANDOFFS = 6
+
+
+def _heading(line):
+    """(level, text) for a Markdown heading, a bold line or a "something:" line."""
+    m = _HEADING.match(line)
+    if not m or (_LIST_ITEM.match(line) and not m.group(3)):
+        return None
+    if m.group(1):
+        return len(m.group(1)), m.group(2).strip('*#: ')
+    if m.group(3):
+        return 7, (m.group(3) + m.group(5)).strip('*: ')
+    return 8, m.group(6).strip('*: ')
+
+
+def item_key(text):
+    """Stable id for a to-do: ignores case, punctuation, Markdown and link targets."""
+    plain = re.sub(r'\]\([^)]*\)', ']', text)
+    plain = ' '.join(re.findall(r'\w+', plain.lower()))
+    return hashlib.sha1(plain[:160].encode('utf-8')).hexdigest()[:12]
+
+
+def extract_handoffs(text):
+    """Lists of remaining work in a message: [{'head', 'items': [{'k','t','d','you'}]}]."""
+    out, cur, level, item, number, broken, fence = [], None, 0, None, 0, False, False
+    for line in text.split('\n'):
+        if line.lstrip().startswith('```'):
+            fence = not fence
+            if item is not None and not broken:
+                item['d'].append(line)
+            continue
+        if fence:
+            if item is not None and not broken:
+                item['d'].append(line)
+            continue
+        h = _heading(line)
+        if h:
+            you = _YOU_HEAD.search(h[1])
+            before = _BEFORE_HEAD.search(h[1])
+            you = you or (before and _ACTION.match(h[1]))      # "Fill these in before you present"
+            cue = (you or before or _LEFT_HEAD.search(h[1])) and not _NOT_HEAD.search(h[1])
+            if cue:
+                cur, level = {'head': h[1][:120], 'you': bool(you), 'before': bool(before), 'items': []}, h[0]
+                out.append(cur)
+            elif cur is not None and (h[0] <= level or _NOT_HEAD.search(h[1])):
+                cur = None
+            item, number, broken = None, 0, False
+            continue
+        if cur is None or not line.strip():
+            continue
+        m = _LIST_ITEM.match(line)
+        if m and len(m.group(1)) < 2:
+            n = int(m.group(2) or 0)
+            if broken and not (n and n == number + 1):
+                item = None       # a list after unrelated prose is not part of this section
+                continue
+            broken, number = False, n
+            t = re.sub(r'^\[ \]\s*', '', m.group(3)).strip()
+            if re.match(r'^(?:\[x\]|~~|✅|✔|☑)', t, re.I):
+                item = None
+                continue
+            item = {'t': t[:600], 'd': [], 'n': n}
+            cur['items'].append(item)
+        elif line[:1] in ' \t':
+            if item is not None and not broken:
+                item['d'].append(line)
+        elif cur['items']:
+            broken = True
+    result = []
+    for sec in out:
+        items = []
+        for it in sec['items'][:25]:
+            plain = re.sub(r'[*_`\[\]]', '', it['t']).strip()
+            you = sec['you'] or bool(_ACTION.match(plain)) or 'left to you' in plain.lower() or bool(sec['before'] and it['n']) or not re.search(r'[A-Za-z]{3}', plain)
+            entry = {'k': item_key(it['t']), 't': it['t'], 'you': you}
+            detail = textwrap.dedent('\n'.join(it['d'])).strip('\n')
+            if detail:
+                entry['d'] = detail[:1500]
+            items.append(entry)
+        if items:
+            result.append({'head': sec['head'], 'items': items})
+    return result
+
+
 def _new_day():
     return {'p': 0, 'm': 0, 't': 0, 'k': {}}
 
@@ -321,7 +435,7 @@ def summarize_transcript(path):
         'toolCalls': 0, 'errors': 0, 'compactions': 0, 'models': {}, 'tools': {},
         'daily': {}, 'hours': {}, 'lastRecap': None, 'lastAsk': None,
         'pendingQuestions': [], 'lastQuestion': None, 'todos': None,
-        'promptList': [],
+        'promptList': [], 'handoffs': [],
     }
     daily = defaultdict(_new_day)
     hours = Counter()
@@ -330,8 +444,19 @@ def summarize_transcript(path):
     seen_msgs = set()
     pending_q = {}        # AskUserQuestion tool id -> [questions]
     last_text = ''
+    last_ref = (None, None)
     last_block = None
     first_dt = last_dt = None
+
+    def end_turn():
+        # Only the text a turn ends with is a hand-off; earlier ones are progress notes
+        sections = extract_handoffs(last_text) if last_text else []
+        if not sections:
+            return
+        if s['handoffs'] and s['handoffs'][-1]['uuid'] == last_ref[0]:
+            return
+        s['handoffs'] = (s['handoffs'] + [{'uuid': last_ref[0], 'ts': to_iso(last_ref[1]),
+                                           'prompts': s['prompts'], 'sections': sections}])[-MAX_HANDOFFS:]
 
     for rec in iter_jsonl(path):
         t = rec.get('type')
@@ -370,6 +495,7 @@ def summarize_transcript(path):
                 text = '[image]'
             if not text:
                 continue
+            end_turn()
             kind, text = classify_user_text(text, rec)
             if kind not in ('prompt', 'command'):
                 continue
@@ -415,6 +541,7 @@ def summarize_transcript(path):
             bt = b.get('type')
             if bt == 'text' and (b.get('text') or '').strip():
                 last_text = b['text']
+                last_ref = (rec.get('uuid'), ts)
                 last_block = 'text'
             elif bt == 'tool_use':
                 last_block = 'tool'
@@ -434,6 +561,7 @@ def summarize_transcript(path):
                     s['todos'] = [{'content': x.get('content'), 'status': x.get('status')}
                                   for x in inp['todos'] if isinstance(x, dict)]
 
+    end_turn()
     for day, model, toks in usage.values():
         k = daily[day]['k'].setdefault(model, [0, 0, 0, 0])
         m = s['models'].setdefault(model, [0, 0, 0, 0])
@@ -792,12 +920,69 @@ def load_memory(claude_dir, project_names):
 
 
 # --------------------------------------------------------------------------
+# Checklist: the user's ticks and own notes (never written into the history)
+# --------------------------------------------------------------------------
+
+class Checklist:
+    def __init__(self, path=None):
+        self.path = Path(path) if path else get_checklist_path()
+        self.lock = threading.Lock()
+
+    def read(self):
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            d = {}
+        done, notes = d.get('done'), d.get('notes')
+        return {'done': done if isinstance(done, dict) else {}, 'notes': notes if isinstance(notes, list) else []}
+
+    def _write(self, d):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix('.tmp')
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(dict(d, version=1), f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self.path)
+
+    def update(self, body):
+        """Apply one change and return the new state. A damaged file raises instead of being replaced."""
+        op = body.get('op')
+        now = int(time.time() * 1000)
+        with self.lock:
+            d = self.read()
+            if op == 'tick':
+                keys = [k for k in body.get('keys') or [] if isinstance(k, str) and k]
+                for k in keys:
+                    if body.get('on'):
+                        d['done'].setdefault(k, now)
+                    else:
+                        d['done'].pop(k, None)
+            elif op == 'import':
+                for k, v in (body.get('done') or {}).items():
+                    d['done'].setdefault(k, v if isinstance(v, (int, float)) else now)
+            elif op == 'add':
+                text = str(body.get('text') or '').strip()[:1000]
+                if not text:
+                    raise ValueError('Empty note')
+                d['notes'].append({'id': uuid.uuid4().hex[:12], 'text': text, 'ts': now,
+                                   'project': str(body.get('project') or '')})
+            elif op == 'remove':
+                d['notes'] = [n for n in d['notes'] if n.get('id') != body.get('id')]
+                d['done'].pop('note|%s' % body.get('id'), None)
+            else:
+                raise ValueError('Unknown operation')
+            self._write(d)
+            return d
+
+
+# --------------------------------------------------------------------------
 # Store: indexes ~/.claude with an mtime-keyed cache
 # --------------------------------------------------------------------------
 
 class Store:
-    def __init__(self, claude_dir, desktop_dir=None, verbose=False, use_cache=True):
+    def __init__(self, claude_dir, desktop_dir=None, verbose=False, use_cache=True, checklist_path=None):
         self.claude_dir = Path(claude_dir)
+        self.checklist = Checklist(checklist_path)
         self.desktop_dir = Path(desktop_dir) if desktop_dir else get_default_desktop_dir()
         self.verbose = verbose
         self.use_cache = use_cache
@@ -1537,6 +1722,8 @@ def make_handler(store, semantic=None):
                 length = min(int(self.headers.get('Content-Length') or 0), 65536)
                 body = json.loads(self.rfile.read(length).decode('utf-8') or '{}') if length else {}
                 p = urlparse(self.path).path
+                if p == '/api/checklist':
+                    return self._json(store.checklist.update(body))
                 if p == '/api/semantic/index':
                     return self._json({'started': self._semantic().start_build()})
                 if p == '/api/ask':
@@ -1584,6 +1771,8 @@ def make_handler(store, semantic=None):
                     return self._send(200, render_page(None).encode('utf-8'), 'text/html; charset=utf-8')
                 if p == '/api/index':
                     return self._json(store.public_index())
+                if p == '/api/checklist':
+                    return self._json(store.checklist.read())
                 if p == '/api/misc':
                     return self._json(store.misc())
                 if p == '/api/prompts':
@@ -1668,7 +1857,7 @@ def build_static(store, output_path, verbose=False):
         conv = store.conversation(s['id'], limit=MAX_STATIC_TOOL_TEXT, include_images=False)
         if conv:
             sessions[s['id']] = conv
-    data = {'index': idx, 'misc': store.misc(), 'prompts': store.prompts(), 'sessions': sessions}
+    data = {'index': idx, 'checklist': store.checklist.read(), 'misc': store.misc(), 'prompts': store.prompts(), 'sessions': sessions}
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(render_page(data), encoding='utf-8')
@@ -1998,6 +2187,31 @@ pre.code.add { border-left: 3px solid var(--green); }
 .sec-head { display: flex; align-items: center; gap: 8px; margin: 26px 0 8px; }
 .sec-head h2 { margin: 0; }
 
+.li { display: flex; gap: 10px; padding: 7px 14px; align-items: flex-start; }
+.li .tick { width: 17px; height: 17px; margin-top: 2px; border: 1.5px solid var(--border2); border-radius: 5px; background: none; flex-shrink: 0; cursor: pointer; display: grid; place-items: center; color: transparent; padding: 0; }
+.li .tick:hover { border-color: var(--green); }
+.li .tick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.li .tick.on { background: var(--green); border-color: var(--green); color: #fff; }
+.li .body { flex: 1; min-width: 0; font-size: 13.5px; overflow-wrap: anywhere; }
+.li .body .md { font-size: 13.5px; }
+.li .body .md p { margin: 0; }
+.li.brief .md p, .li.brief .text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.li.dismissed .body { opacity: .5; }
+.li.dismissed .body .md, .li.dismissed .body .text { text-decoration: line-through; }
+.li .body details { margin-top: 3px; }
+.li .body details summary { font-size: 12px; color: var(--faint); cursor: pointer; }
+.lgroup { padding: 0 0 8px; margin-bottom: 12px; }
+.lgroup-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 12px 14px 4px; }
+.lgroup-head .btn { margin-left: auto; }
+.lgroup-sub { font-size: 12px; font-weight: 500; color: var(--muted); padding: 8px 14px 2px; }
+.lgroup-stale { display: flex; gap: 6px; align-items: center; font-size: 12px; padding: 2px 14px; color: var(--amber); }
+.lgroup-stale a { text-decoration: underline; }
+.lgroup-old { padding: 4px 14px 0; }
+.lgroup-old > summary { font-size: 12px; color: var(--faint); cursor: pointer; }
+.lgroup-old .li, .lgroup-old .lgroup-sub, .status-card .li, .status-card .lgroup-sub { padding-left: 0; padding-right: 0; }
+.addnote { display: flex; gap: 8px; margin: 12px 0; flex-wrap: wrap; }
+.addnote input { flex: 1; min-width: 200px; }
+
 /* charts */
 .chart { position: relative; }
 .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
@@ -2175,6 +2389,7 @@ function staticApi(path) {
   const p = u.pathname;
   if (p === '/api/index') return STATIC.index;
   if (p === '/api/misc') return STATIC.misc;
+  if (p === '/api/checklist') return STATIC.checklist || {done: {}, notes: []};
   if (p === '/api/prompts') return STATIC.prompts;
   if (p === '/api/search') return staticSearch(u.searchParams);
   if (p.startsWith('/api/semantic/')) return {ollama: false, staticMode: true, models: [], chatModels: [], chunks: 0};
@@ -2212,6 +2427,7 @@ async function loadIndex(force) {
   if (!state.index || force) {
     state.index = await api('/api/index');
     state.byId = new Map(state.index.sessions.map(s => [s.id, s]));
+    await loadChecks();
     state.loadedAt = Date.now();
   }
   return state.index;
@@ -2232,8 +2448,43 @@ async function refresh() {
 }
 
 // ---------- open items ----------
-function dismissed() { return pref('dismissed', {}); }
-function setDismissed(key, on) { const d = dismissed(); if (on) d[key] = Date.now(); else delete d[key]; setPref('dismissed', d); }
+// Ticks and own notes live in ~/.claude-explorer/checklist.json; a static export keeps new ticks in the browser.
+async function loadChecks() {
+  try {
+    state.checks = await api('/api/checklist');
+    const old = pref('dismissed', {});
+    if (!STATIC && Object.keys(old).length) { state.checks = await postJSON('/api/checklist', {op: 'import', done: old}); setPref('dismissed', {}); }
+    state.checksError = null;
+  } catch (e) { state.checks = state.checks || {done: {}, notes: []}; state.checksError = e.message; }
+}
+function dismissed() { const c = (state.checks && state.checks.done) || {}; return STATIC ? Object.assign({}, c, pref('dismissed', {})) : c; }
+async function setDone(keys, on) {
+  if (STATIC) { const d = pref('dismissed', {}); keys.forEach(k => { d[k] = on ? Date.now() : 0; }); setPref('dismissed', d); return true; }
+  try { state.checks = await postJSON('/api/checklist', {op: 'tick', keys, on}); return true; }
+  catch (e) { toast('Could not save: ' + e.message); return false; }
+}
+// Items from the lists Claude ends its messages with. Only the newest list counts; older ones carry `old`.
+function handoffItems(s) {
+  const out = [], seen = new Set(), lists = s.handoffs || [];
+  for (let n = lists.length - 1; n >= 0; n--) {
+    const h = lists[n];
+    for (const sec of h.sections) for (const it of sec.items) {
+      if (seen.has(it.k)) continue;
+      seen.add(it.k);
+      out.push({cat: it.you ? 'step' : 'left', text: it.t, more: it.d, s, ts: h.ts || s.lastActivity, key: 'li|' + s.id + '|' + it.k,
+                head: sec.head, uuid: h.uuid, after: Math.max(0, (s.prompts || 0) - h.prompts), old: n < lists.length - 1});
+    }
+  }
+  return out;
+}
+const ON_ME = {action: 1, ask: 1, review: 1, step: 1, note: 1};
+function onMe(i) { return !!ON_ME[i.cat] && !i.old; }
+function noteItems() {
+  return ((state.checks && state.checks.notes) || []).map(n => {
+    const p = state.index.projects.find(x => x.key === n.project);
+    return {cat: 'note', text: n.text, noteId: n.id, ts: new Date(n.ts).toISOString(), key: 'note|' + n.id, s: {id: '', title: 'Your notes', projectKey: n.project, projectName: p ? p.name : ''}};
+  });
+}
 function sessionOpenItems(s) {
   const out = [];
   const add = (cat, text, extra) => { if (text) out.push(Object.assign({cat, text, s, ts: s.lastActivity, key: cat + '|' + s.id + '|' + hashStr(text)}, extra || {})); };
@@ -2246,11 +2497,11 @@ function sessionOpenItems(s) {
   if (s.lastQuestion && !asked.size && !s.needsAction) add('ask', s.lastQuestion, {detail: "Claude's last message ended with a question"});
   (s.suggestions || []).forEach(sg => add('suggest', sg.title || 'Suggested task', {prompt: sg.prompt}));
   if (s.todos) { const open = s.todos.filter(t => t.status !== 'completed'); if (open.length) add('todo', open.map(t => t.content).join('\n'), {todos: s.todos}); }
-  return out;
+  return out.concat(handoffItems(s));
 }
 function allOpenItems(opts) {
   opts = opts || {};
-  const items = [];
+  const items = noteItems();
   const idx = state.index;
   for (const s of idx.sessions) {
     if (s.isArchived && !opts.archived) continue;
@@ -2270,7 +2521,7 @@ function allOpenItems(opts) {
 function openCount() {
   if (!state.index) return 0;
   const d = dismissed(), cutoff = Date.now() - 30 * 86400000;
-  return allOpenItems().filter(i => !d[i.key] && (toDate(i.ts) || 0) >= cutoff && i.cat !== 'suggest').length;
+  return allOpenItems().filter(i => onMe(i) && !d[i.key] && (i.cat === 'note' || (toDate(i.ts) || 0) >= cutoff)).length;
 }
 
 // ---------- shell ----------
@@ -2367,10 +2618,11 @@ function dateBucket(ts) {
 }
 function sessionBadges(s) {
   let b = '';
-  const items = sessionOpenItems(s).filter(i => i.cat !== 'suggest');
+  const done = dismissed(), items = sessionOpenItems(s).filter(i => onMe(i) && !done[i.key]);
   if (s.needsAction || s.status === 'blocked') b += '<span class="dot amber" title="Needs your action"></span>';
   else if (s.status === 'review_ready') b += '<span class="dot blue" title="Ready for review"></span>';
   else if (items.some(i => i.cat === 'ask')) b += '<span class="dot accent" title="Claude asked you something"></span>';
+  else if (items.length) b += '<span class="dot amber" title="' + items.length + ' step' + (items.length === 1 ? '' : 's') + ' left for you"></span>';
   if (s.isArchived) b += '<span title="Archived" style="display:inline-flex">' + icon('archive', 12) + '</span>';
   return b;
 }
@@ -2643,6 +2895,10 @@ function renderStatusCard(s, conv) {
   const rows = [];
   const row = (k, v) => { if (v) rows.push('<div class="row"><div class="k">' + k + '</div><div style="flex:1;min-width:0">' + v + '</div></div>'); };
   row('Needs your action', s.needsAction ? '<b style="font-weight:500">' + esc(s.needsAction) + '</b>' : '');
+  const steps = handoffItems(s), newest = steps.filter(i => !i.old);
+  row('On you', renderSections(newest.filter(onMe)));
+  row('Unfinished', renderSections(newest.filter(i => !onMe(i))));
+  if (steps.length > newest.length) row('Older lists', '<details class="lgroup-old" style="padding:0"><summary>' + (steps.length - newest.length) + ' items from earlier in this session</summary>' + renderSections(steps.filter(i => i.old)) + '</details>');
   row('Status', s.statusDetail ? esc(s.statusDetail) : '');
   row('Last recap', s.lastRecap ? esc(s.lastRecap) : '');
   row('Claude asked', s.lastAsk ? esc(s.lastAsk) : '');
@@ -2692,7 +2948,7 @@ async function viewOverview(main) {
   const agAll = aggregate(idx.sessions, null);
   const tok30 = Object.values(ag30.models).reduce((a, t) => a + t[0] + t[1] + t[2] + t[3], 0);
   const d = dismissed();
-  const open = allOpenItems().filter(i => !d[i.key] && i.cat !== 'suggest').sort((a, b) => (b.ts || '').localeCompare(a.ts || ''));
+  const open = allOpenItems().filter(i => onMe(i) && !d[i.key]).sort((a, b) => (b.ts || '').localeCompare(a.ts || ''));
   const pu = (state.misc && state.misc.planUsage) || [];
   const lastPu = pu[pu.length - 1];
   const kpi = (l, v, s, href) => '<' + (href ? 'a href="' + href + '"' : 'div') + ' class="card kpi"><div class="l">' + l + '</div><div class="v">' + v + '</div><div class="s">' + (s || '&nbsp;') + '</div></' + (href ? 'a' : 'div') + '>';
@@ -2701,7 +2957,7 @@ async function viewOverview(main) {
     '<a class="btn" href="#/usage">' + icon('usage', 13) + ' Full usage</a></div>' +
     '<div class="grid g-kpi">' +
       kpi('Sessions', fmtNum(idx.sessions.length), fmtNum(idx.sessions.length - live.length) + ' archived', '#/sessions') +
-      kpi('Open items', fmtNum(open.filter(i => (toDate(i.ts) || 0) >= Date.now() - 30 * 86400000).length), 'last 30 days', '#/open') +
+      kpi('On you', fmtNum(openCount()), 'last 30 days', '#/open') +
       kpi('Your prompts', fmtNum(agAll.prompts), fmtNum(ag30.prompts) + ' in last 30 days', '#/prompts') +
       kpi('Projects', fmtNum(idx.projects.length), '', '#/projects') +
       kpi('Tokens (30 days)', fmtCompact(tok30), fmtCompact(Object.values(ag30.models).reduce((a, t) => a + t[1], 0)) + ' output', '#/usage') +
@@ -2710,10 +2966,9 @@ async function viewOverview(main) {
     '</div>' +
     '<div class="grid g-2" style="margin-top:12px"><div class="card"><h3>Activity · last 30 days</h3><div class="sub" style="margin-top:0">Your prompts per day</div><div id="ovChart" style="margin-top:8px"></div></div>' +
     '<div class="card" style="padding:0"><div style="padding:14px 16px 6px;display:flex;justify-content:space-between"><h3>Needs your attention</h3><a class="small muted" href="#/open">See all →</a></div>' +
-      (open.length ? open.slice(0, 5).map(i => renderOpenItem(i, true)).join('') : '<div class="empty" style="padding:30px">Nothing waiting on you</div>') + '</div></div>' +
+      (open.length ? open.slice(0, 6).map(i => renderLine(i, {source: true, brief: true})).join('') : '<div class="empty" style="padding:30px">Nothing waiting on you</div>') + '</div></div>' +
     '<h2>Continue where you left off</h2><div class="grid g-cards">' + live.slice(0, 9).map(sessionCard).join('') + '</div></div>';
   barChart($('#ovChart'), days, [{name: 'Prompts', color: 'var(--accent)', values: days.map(k => (ag30.days.get(k) || {}).p || 0)}], {height: 170, fmt: fmtNum});
-  bindOpenItemButtons(main, () => viewOverview(main));
 }
 function sessionCard(s) {
   return '<a class="card" href="#/sessions/' + attr(s.id) + '"><div class="card-title">' + esc(s.title) + '</div><div class="card-sub">' + esc(s.projectName) + ' · ' + relTime(s.lastActivity) + (s.branch ? ' · ⎇ ' + esc(s.branch) : '') + '</div>' +
@@ -2723,54 +2978,104 @@ function sessionCard(s) {
 }
 
 // ---------- open items view ----------
-const CAT_META = {
-  action: ['Needs your action', 'The desktop app marked these sessions as blocked on you', 'amber'],
-  ask: ['Claude is waiting for your answer', 'The session ended with a question or an unanswered prompt', 'accent'],
-  review: ['Ready for review', 'Work finished and waiting for you to review', 'blue'],
-  todo: ['Unfinished tasks', 'Task lists with items not marked completed', 'green'],
-  suggest: ['Suggested follow-ups', 'Follow-up sessions Claude proposed that you have not started', ''],
-};
-function renderOpenItem(i, compact) {
-  const dis = dismissed()[i.key];
-  const s = i.s;
-  let text = '';
-  if (i.tasks || i.todos) text = renderTodos((i.tasks || i.todos).map(t => ({content: t.subject || t.content, status: t.status})).filter(t => !compact || t.status !== 'completed').slice(0, compact ? 3 : 100));
-  else text = '<div class="text' + (compact ? ' clamp' : '') + '">' + esc(i.text) + '</div>';
-  return '<div class="oi' + (dis ? ' dismissed' : '') + '"><span class="dot ' + (CAT_META[i.cat][2] || '') + '" style="margin-top:7px"></span><div class="body">' + text +
-    (!compact && i.detail && i.detail !== i.text ? '<div class="small muted" style="margin-top:4px">' + esc(i.detail) + '</div>' : '') +
-    '<div class="src">' + (s.lastActivity !== undefined || state.byId.has(s.id) ? '<a href="#/sessions/' + attr(s.id) + '">' + esc(s.title) + '</a>' : '<span>' + esc(s.title) + '</span>') +
-    (s.projectName ? '<span>·</span><span>' + esc(s.projectName) + '</span>' : '') + '<span>·</span><span>' + relTime(i.ts) + '</span>' + (s.isArchived ? '<span class="badge">archived</span>' : '') + '</div></div>' +
-    (compact ? '' : '<div class="acts">' + (i.prompt ? '<button class="btn ghost" data-copy="' + attr(i.prompt) + '" title="Copy the suggested prompt">' + icon('copy', 13) + '</button>' : '') +
-      '<button class="btn ghost" data-dismiss="' + attr(i.key) + '" title="' + (dis ? 'Restore' : 'Mark as done') + '">' + icon(dis ? 'undo' : 'check', 14) + '</button></div>') + '</div>';
+const CAT_LABEL = {action: 'Needs your action', ask: 'Claude asked', review: 'Ready for review', suggest: 'Suggested follow-up', todo: 'Unfinished task list'};
+function renderLine(i, opts) {
+  opts = opts || {};
+  const done = !!dismissed()[i.key];
+  // Links to files in the repository cannot be opened from here, so keep only their text
+  const plain = t => String(t).replace(/\[([^\]]+)\]\((?!https?:)[^)]*\)/g, '$1');
+  let body;
+  if (i.tasks || i.todos) body = renderTodos((i.tasks || i.todos).map(t => ({content: t.subject || t.content, status: t.status})).filter(t => t.status !== 'deleted'));
+  else if (i.cat === 'note') body = '<div class="text">' + esc(i.text) + '</div>';
+  else body = '<div class="md">' + md(plain(i.text)) + '</div>';
+  if (i.more && !opts.brief) body += '<details><summary>Details</summary><div class="md">' + md(plain(i.more)) + '</div></details>';
+  if (opts.source) body += '<div class="small faint">' + (i.s.id ? '<a href="' + itemHref(i) + '">' + esc(i.s.title) + '</a>' : esc(i.s.title)) + (i.s.projectName ? ' · ' + esc(i.s.projectName) : '') + ' · ' + relTime(i.ts) + '</div>';
+  return '<div class="li' + (done ? ' dismissed' : '') + (opts.brief ? ' brief' : '') + '"><button class="tick' + (done ? ' on' : '') + '" role="checkbox" aria-checked="' + done + '" aria-label="Done" data-tick="' + attr(i.key) + '">' + icon('check', 11) + '</button><div class="body">' + body + '</div>' +
+    (i.prompt ? '<button class="btn ghost" data-copy="' + attr(i.prompt) + '" title="Copy the suggested prompt">' + icon('copy', 13) + '</button>' : '') +
+    (i.noteId && !STATIC ? '<button class="btn ghost small" data-rmnote="' + attr(i.noteId) + '" title="Delete this note">Delete</button>' : '') + '</div>';
 }
-function bindOpenItemButtons(root, rerender) {
-  $$('[data-dismiss]', root).forEach(b => b.onclick = () => { const k = b.dataset.dismiss; setDismissed(k, !dismissed()[k]); rerender(); renderRail(parseRoute().parts[0] || 'overview'); });
-  $$('[data-copy]', root).forEach(b => b.onclick = () => copy(b.dataset.copy, 'Prompt'));
+function itemHref(i) { return '#/sessions/' + attr(i.s.id) + (i.uuid ? '?m=' + encodeURIComponent(i.uuid) : ''); }
+function renderSections(items, opts) {
+  let h = '', last = null;
+  for (const i of items) {
+    const head = i.head || CAT_LABEL[i.cat] || '';
+    if (head !== last && head) h += '<div class="lgroup-sub">' + esc(head.replace(/[*_`]/g, '')) + '</div>';
+    last = head;
+    h += renderLine(i, opts);
+  }
+  return h;
+}
+// One card per session. `context` supplies the older lists to fold away under it.
+function renderGroups(items, context) {
+  const groups = new Map();
+  for (const i of items) { const k = i.s.id || 'notes|' + (i.s.projectKey || ''); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(i); }
+  const latest = g => g.reduce((m, i) => (i.ts || '') > m ? i.ts : m, '');
+  return Array.from(groups.values()).sort((a, b) => latest(b).localeCompare(latest(a))).map(g => {
+    const s = g[0].s, listed = g.find(i => i.uuid && !i.old), d = dismissed();
+    const older = (context || []).filter(i => i.old && i.s.id === s.id && s.id);
+    const open = g.filter(i => !d[i.key]).map(i => i.key);
+    return '<div class="card lgroup"><div class="lgroup-head">' + (s.id ? '<a href="#/sessions/' + attr(s.id) + '" style="font-weight:500">' + esc(s.title) + '</a>' : '<b style="font-weight:500">' + esc(s.title) + '</b>') +
+      '<span class="small faint">' + (s.projectName ? esc(s.projectName) + ' · ' : '') + relTime(latest(g)) + '</span>' + (s.isArchived ? '<span class="badge">archived</span>' : '') +
+      (open.length > 1 ? '<button class="btn ghost small" data-tickall="' + attr(JSON.stringify(open)) + '">Mark all done</button>' : '') + '</div>' +
+      (listed && listed.after ? '<div class="lgroup-stale"><span>You sent ' + listed.after + ' message' + (listed.after === 1 ? '' : 's') + ' after this list, so some of it may be done.</span><a href="' + itemHref(listed) + '">See where</a></div>' : '') +
+      renderSections(g) + (older.length ? '<details class="lgroup-old"><summary>Older lists in this session (' + older.length + ')</summary>' + renderSections(older) + '</details>' : '') + '</div>';
+  }).join('');
+}
+document.addEventListener('click', async e => {
+  const b = e.target.closest && e.target.closest('[data-tick],[data-tickall],[data-rmnote],.li [data-copy]');
+  if (!b) return;
+  e.preventDefault();
+  if (b.dataset.copy) { copy(b.dataset.copy, 'Prompt'); return; }
+  if (b.dataset.rmnote) {
+    if (!confirm('Delete this note?')) return;
+    try { state.checks = await postJSON('/api/checklist', {op: 'remove', id: b.dataset.rmnote}); } catch (err) { toast(err.message); return; }
+    route(); return;
+  }
+  // Ticked lines stay in place, struck through, until the page is drawn again, so a slip is easy to undo
+  const keys = b.dataset.tick ? [b.dataset.tick] : JSON.parse(b.dataset.tickall), on = b.dataset.tick ? !b.classList.contains('on') : true;
+  if (!await setDone(keys, on)) return;
+  $$('[data-tick]').forEach(t => { if (!keys.includes(t.dataset.tick)) return; t.classList.toggle('on', on); t.setAttribute('aria-checked', on); t.closest('.li').classList.toggle('dismissed', on); });
+  if (b.dataset.tickall) b.remove();
+  renderRail(parseRoute().parts[0] || 'overview');
+  drawOpenCounts();
+});
+function openLists(o) {
+  const cutoff = o.period ? Date.now() - o.period * 86400000 : 0, d = dismissed();
+  const all = allOpenItems({archived: o.archived}).filter(i => (!o.project || i.s.projectKey === o.project) && (i.cat === 'note' || (toDate(i.ts) || 0) >= cutoff));
+  return {all, me: all.filter(i => onMe(i) && !d[i.key]), work: all.filter(i => !onMe(i) && !i.old && !d[i.key]), done: all.filter(i => d[i.key])};
+}
+function openOpts() { return Object.assign({period: 30, archived: false, tab: 'me', project: ''}, pref('openOpts', {})); }
+function drawOpenCounts() {
+  if (!$('#oTab')) return;
+  const l = openLists(openOpts());
+  $$('#oTab button').forEach(b => { b.querySelector('span').textContent = l[b.dataset.t].length; });
 }
 async function viewOpen(main) {
-  const o = pref('openOpts', {period: 30, archived: false, showDismissed: false});
-  const cutoff = o.period ? Date.now() - o.period * 86400000 : 0;
-  const d = dismissed();
-  const all = allOpenItems({archived: o.archived}).filter(i => (toDate(i.ts) || 0) >= cutoff);
-  const visible = all.filter(i => o.showDismissed || !d[i.key]).sort((a, b) => (b.ts || '').localeCompare(a.ts || ''));
-  const hiddenCount = all.filter(i => d[i.key]).length;
-  let h = '<div class="page narrow"><div class="page-head"><div><h1>Open items</h1><div class="sub">Questions, blockers, unfinished tasks and suggestions across your sessions. Mark items done to hide them (saved in this browser).</div></div></div>' +
-    '<div class="toolbar"><div class="seg" id="oPeriod">' + [[7, '7 days'], [30, '30 days'], [90, '90 days'], [0, 'All time']].map(p => '<button data-p="' + p[0] + '" class="' + (o.period === p[0] ? 'on' : '') + '">' + p[1] + '</button>').join('') + '</div>' +
-    '<label class="chk"><input type="checkbox" id="oArch"' + (o.archived ? ' checked' : '') + '> Include archived sessions</label>' +
-    '<label class="chk"><input type="checkbox" id="oDis"' + (o.showDismissed ? ' checked' : '') + '> Show done (' + hiddenCount + ')</label></div>';
-  for (const cat of Object.keys(CAT_META)) {
-    const list = visible.filter(i => i.cat === cat);
-    if (!list.length) continue;
-    h += '<div class="sec-head"><span class="dot ' + CAT_META[cat][2] + '"></span><h2>' + CAT_META[cat][0] + '</h2><span class="badge">' + list.length + '</span><span class="small faint">' + CAT_META[cat][1] + '</span></div>' +
-      '<div class="card" style="padding:0">' + list.map(i => renderOpenItem(i)).join('') + '</div>';
-  }
-  if (!visible.length) h += '<div class="empty">Nothing open in this period ✓</div>';
-  main.innerHTML = h + '</div>';
+  const o = openOpts();
+  const lists = openLists(o);
+  const projects = state.index.projects.map(p => '<option value="' + attr(p.key) + '"' + (p.key === o.project ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('');
+  const sub = {me: 'Steps Claude left for you, questions waiting for your answer, and your own notes.', work: 'Things Claude said are not built, tested or finished, open task lists, and suggested follow-ups.', done: 'Everything you ticked off. Untick an item to bring it back.'}[o.tab];
+  const empty = {me: 'Nothing is waiting on you in this period ✓', work: 'No unfinished work in this period ✓', done: 'Nothing ticked off yet'}[o.tab];
+  const d = dismissed(), shown = lists[o.tab] || lists.me;
+  main.innerHTML = '<div class="page narrow"><div class="page-head"><div><h1>Open items</h1><div class="sub">' + sub + ' Ticking never changes your history.</div></div></div>' +
+    (state.checksError ? '<div class="err-box">Could not read your saved ticks: ' + esc(state.checksError) + '</div>' : '') +
+    '<div class="toolbar"><div class="seg" id="oTab">' + [['me', 'On me'], ['work', 'Unfinished work'], ['done', 'Done']].map(t => '<button data-t="' + t[0] + '" class="' + (o.tab === t[0] ? 'on' : '') + '">' + t[1] + ' <span class="faint">' + lists[t[0]].length + '</span></button>').join('') + '</div>' +
+    '<select class="input" id="oProj"><option value="">All projects</option>' + projects + '</select>' +
+    '<select class="input" id="oPeriod">' + [[7, 'Last 7 days'], [30, 'Last 30 days'], [90, 'Last 90 days'], [0, 'All time']].map(p => '<option value="' + p[0] + '"' + (o.period === p[0] ? ' selected' : '') + '>' + p[1] + '</option>').join('') + '</select>' +
+    '<label class="chk"><input type="checkbox" id="oArch"' + (o.archived ? ' checked' : '') + '> Include archived</label></div>' +
+    (o.tab === 'me' && !STATIC ? '<form class="addnote" id="oAdd"><input class="input" id="oNote" maxlength="1000" placeholder="Add your own to-do' + (o.project ? ' for this project' : '') + '…"><button class="btn" type="submit">Add</button></form>' : '') +
+    (shown.length ? (o.tab === 'done' ? '<div class="card" style="padding:6px 0">' + shown.sort((a, b) => d[b.key] - d[a.key]).map(i => renderLine(i, {source: true})).join('') + '</div>' : renderGroups(shown, o.tab === 'me' ? lists.all.filter(i => !d[i.key]) : null)) : '<div class="empty">' + empty + '</div>') + '</div>';
   const save = patch => { setPref('openOpts', Object.assign(o, patch)); viewOpen(main); };
-  $$('#oPeriod button').forEach(b => b.onclick = () => save({period: +b.dataset.p}));
+  $$('#oTab button').forEach(b => b.onclick = () => save({tab: b.dataset.t}));
+  $('#oProj').onchange = e => save({project: e.target.value});
+  $('#oPeriod').onchange = e => save({period: +e.target.value});
   $('#oArch').onchange = e => save({archived: e.target.checked});
-  $('#oDis').onchange = e => save({showDismissed: e.target.checked});
-  bindOpenItemButtons(main, () => viewOpen(main));
+  if ($('#oAdd')) $('#oAdd').onsubmit = async e => {
+    e.preventDefault();
+    const text = $('#oNote').value.trim(); if (!text) return;
+    try { state.checks = await postJSON('/api/checklist', {op: 'add', text, project: o.project}); } catch (err) { toast('Could not save: ' + err.message); return; }
+    await viewOpen(main); renderRail('open'); $('#oNote').focus();
+  };
 }
 
 // ---------- search ----------
@@ -3091,10 +3396,10 @@ async function viewProjects(main, parts) {
   const draw = () => {
     const f = $('#pjf').value.toLowerCase();
     $('#pjl').innerHTML = idx.projects.filter(p => !f || (p.name + ' ' + p.path).toLowerCase().includes(f)).map(p => {
-      const open = allOpenItems().filter(i => i.s.projectKey === p.key && !dismissed()[i.key] && i.cat !== 'suggest').length;
+      const open = allOpenItems().filter(i => i.s.projectKey === p.key && onMe(i) && !dismissed()[i.key]).length;
       return '<a class="card" href="#/projects/' + attr(p.key) + '"><div class="card-title">' + esc(p.name) + '</div><div class="card-sub mono" title="' + attr(p.path) + '">' + esc(p.path) + '</div>' +
         '<div class="card-foot"><span class="badge">' + p.sessions + ' sessions</span><span class="badge">' + fmtNum(p.prompts) + ' prompts</span><span class="badge">' + fmtCompact(p.tokens[1]) + ' output tokens</span>' +
-        (open ? '<span class="badge amber">' + open + ' open</span>' : '') + '<span class="badge">' + relTime(p.last) + '</span></div></a>';
+        (open ? '<span class="badge amber">' + open + ' on you</span>' : '') + '<span class="badge">' + relTime(p.last) + '</span></div></a>';
     }).join('') || '<div class="empty">No projects</div>';
   };
   $('#pjf').oninput = draw; draw();
@@ -3107,16 +3412,16 @@ function viewProject(main, key) {
   const ag = aggregate(ss, null);
   const d = dismissed();
   const open = allOpenItems({archived: true}).filter(i => i.s.projectKey === key && !d[i.key]);
+  const mine = open.filter(onMe), rest = open.filter(i => !onMe(i) && !i.old);
   main.innerHTML = '<div class="page"><div class="crumbs"><a href="#/projects">Projects</a><span>/</span></div><div class="page-head"><div><h1>' + esc(p.name) + '</h1><div class="sub mono">' + esc(p.path) + '</div></div>' +
     '<div class="toolbar"><a class="btn" href="#/search?project=' + encodeURIComponent(key) + '">' + icon('search', 13) + ' Search in project</a><button class="btn" id="pjSessions">' + icon('sessions', 13) + ' Open in session list</button></div></div>' +
     '<div class="grid g-kpi">' + [['Sessions', fmtNum(ss.length), p.archived + ' archived'], ['Prompts', fmtNum(ag.prompts)], ['Tool calls', fmtNum(ag.toolCalls)], ['Output tokens', fmtCompact(p.tokens[1])], ['Last active', relTime(p.last)]].map(k => '<div class="card kpi"><div class="l">' + k[0] + '</div><div class="v">' + k[1] + '</div><div class="s">' + (k[2] || '&nbsp;') + '</div></div>').join('') + '</div>' +
-    (open.length ? '<h2>Open items</h2><div class="card" style="padding:0">' + open.map(i => renderOpenItem(i)).join('') + '</div>' : '') +
+    (mine.length ? '<h2>On you</h2>' + renderGroups(mine, open) : '') + (rest.length ? '<h2>Unfinished work</h2>' + renderGroups(rest) : '') +
     '<h2>Sessions</h2><div class="tablewrap"><table class="t"><thead><tr><th>Title</th><th>Branch</th><th class="n">Prompts</th><th class="n">Output</th><th class="n">Last active</th></tr></thead><tbody>' +
     ss.map(s => '<tr class="click" data-href="#/sessions/' + attr(s.id) + '"><td><div style="display:flex;gap:6px;align-items:center">' + sessionBadges(s) + '<span>' + esc(s.title) + '</span></div></td><td class="small muted">' + esc(s.branch || '') + '</td><td class="n">' + fmtNum(s.prompts) + '</td><td class="n">' + fmtCompact(sumTokens(s.models)[1]) + '</td><td class="n">' + relTime(s.lastActivity) + '</td></tr>').join('') + '</tbody></table></div>' +
     (mem.length ? '<h2>Memory &amp; instructions</h2>' + mem.map(m => '<details class="card" style="margin-bottom:8px"><summary style="display:flex;gap:8px;align-items:center">' + icon('chev', 12).replace('<svg', '<svg class="chev"') + '<b style="font-weight:500">' + esc(m.name) + '</b><span class="small faint mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.path) + '</span></summary><div class="md" style="margin-top:12px">' + md(m.content) + '</div></details>').join('') : '') + '</div>';
   $$('tr[data-href]', main).forEach(r => r.onclick = () => location.hash = r.dataset.href);
   $('#pjSessions').onclick = () => { state.project = key; state.showArchived = state.showArchived || false; location.hash = '#/sessions'; };
-  bindOpenItemButtons(main, () => viewProject(main, key));
 }
 
 // ---------- tasks ----------

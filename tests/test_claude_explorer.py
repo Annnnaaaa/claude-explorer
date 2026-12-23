@@ -114,7 +114,7 @@ class ExplorerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.claude, self.desktop = make_fixture(self.tmp)
-        self.store = ce.Store(self.claude, self.desktop, use_cache=False)
+        self.store = ce.Store(self.claude, self.desktop, use_cache=False, checklist_path=self.tmp / 'checklist.json')
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -215,6 +215,98 @@ class ExplorerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_extract_handoffs(self):
+        text = """All done and tested.
+
+## What I did
+- Fixed the build
+
+## What's left for you
+1. **Push the repo.** CI needs it.
+   ```bash
+   git push
+   ```
+
+2. Buy a test ticket
+   - on a phone
+3. [x] Merge
+
+Publish it first, or CI fails.
+- not part of the list
+
+**Still left:**
+- Renew the domain
+- Payment is untested
+
+**Before you deploy:**
+- The old bundle still works
+
+## Two things you need to know
+- It is slow
+"""
+        got = ce.extract_handoffs(text)
+        self.assertEqual([(s['head'], [i['you'] for i in s['items']]) for s in got],
+                         [("What's left for you", [True, True]), ('Still left', [True, False]), ('Before you deploy', [False])])
+        first = got[0]['items'][0]
+        self.assertIn('git push', first['d'])
+        self.assertIn('on a phone', got[0]['items'][1]['d'])
+        # the same item keeps its key when only markup or links change
+        self.assertEqual(ce.item_key('**Push** [the repo](a.md)'), ce.item_key('push [the repo](b.md)'))
+        self.assertTrue(ce.extract_handoffs('**Ուղարկելու համար**\n1. Սեղմեք կոճակը')[0]['items'][0]['you'])
+        self.assertTrue(ce.extract_handoffs('Вам нужно сделать:\n- Обновить ключ')[0]['items'][0]['you'])
+        self.assertTrue(ce.extract_handoffs('**Fill these in before you present:**\n- Slide 12')[0]['items'][0]['you'])
+        self.assertTrue(ce.extract_handoffs('## Not done\n- Pushing is left to you')[0]['items'][0]['you'])
+        self.assertEqual(ce.extract_handoffs('Plain answer:\n- one\n- two'), [])
+
+    def test_handoffs_come_from_the_end_of_a_turn(self):
+        p = self.tmp / 'h.jsonl'
+        say = lambda u, text: rec(type='assistant', uuid=u, timestamp='2026-10-01T10:00:00Z',
+                                  message={'id': u, 'role': 'assistant', 'content': [{'type': 'text', 'text': text}]})
+        ask = lambda u, text: rec(type='user', uuid=u, timestamp='2026-10-01T10:00:00Z', message={'role': 'user', 'content': text})
+        write_jsonl(p, [ask('1', 'go'), say('2', 'Still to do:\n- Write the parser'), say('3', 'To deploy:\n1. Set the key'),
+                        ask('4', 'thanks'), say('5', 'To deploy:\n1. Set the key\n2. Run it'), ask('6', 'done'), say('7', 'Great.')])
+        s = ce.summarize_transcript(p)
+        self.assertEqual([h['uuid'] for h in s['handoffs']], ['3', '5'])
+        self.assertEqual([h['prompts'] for h in s['handoffs']], [1, 2])
+        self.assertEqual(s['prompts'], 3)       # so one reply followed the newest list
+
+    def test_checklist_file(self):
+        path = self.tmp / 'state' / 'checklist.json'
+        c = ce.Checklist(path)
+        self.assertEqual(c.read(), {'done': {}, 'notes': []})
+        c.update({'op': 'tick', 'keys': ['a', 'b'], 'on': True})
+        c.update({'op': 'tick', 'keys': ['a'], 'on': False})
+        c.update({'op': 'import', 'done': {'old': 5}})
+        note = c.update({'op': 'add', 'text': ' Զանգել ', 'project': 'p'})['notes'][0]
+        self.assertEqual((note['text'], note['project']), ('Զանգել', 'p'))
+        d = ce.Checklist(path).read()
+        self.assertEqual((sorted(d['done']), d['done']['old']), (['b', 'old'], 5))
+        self.assertEqual(c.update({'op': 'remove', 'id': note['id']})['notes'], [])
+        with self.assertRaises(ValueError):
+            c.update({'op': 'nope'})
+        # a damaged file is reported, never overwritten
+        path.write_text('{broken', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            c.update({'op': 'tick', 'keys': ['x'], 'on': True})
+        self.assertEqual(path.read_text(encoding='utf-8'), '{broken')
+
+    def test_checklist_endpoint(self):
+        server = ce.ThreadingServer(('127.0.0.1', 0), ce.make_handler(self.store))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = 'http://127.0.0.1:%d/api/checklist' % server.server_address[1]
+        body = json.dumps({'op': 'tick', 'keys': ['k'], 'on': True}).encode()
+        try:
+            req = urllib.request.Request(url, body, {'Content-Type': 'application/json'})
+            self.assertIn('k', json.loads(urllib.request.urlopen(req).read())['done'])
+            self.assertIn('k', json.loads(urllib.request.urlopen(url).read())['done'])
+            evil = urllib.request.Request(url, body, {'Content-Type': 'application/json', 'Origin': 'http://evil.example.com'})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(evil)
+            self.assertEqual(cm.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_parse_ts_variants(self):
         self.assertIsNotNone(ce.parse_ts('2026-10-01T10:00:00.1Z'))
         self.assertIsNotNone(ce.parse_ts(1790000000000))
@@ -278,7 +370,7 @@ class SemanticTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.claude, self.desktop = make_fixture(self.tmp)
-        self.store = ce.Store(self.claude, self.desktop, use_cache=False)
+        self.store = ce.Store(self.claude, self.desktop, use_cache=False, checklist_path=self.tmp / 'checklist.json')
         self.fake = FakeOllama()
         self.sem = ce.SemanticIndex(self.store, ollama_url=self.fake.url, cache_dir=self.tmp / 'sem')
 

@@ -12,7 +12,7 @@ Claude Explorer runs a small local web server (Python standard library only, not
 
 - **Sessions**: every session in every project, grouped by date or project, with desktop app titles and archive state, a filter box, and a "show archived" toggle.
 - **Conversation view**: Markdown-rendered messages, collapsible tool calls with their inputs and results (diffs for edits, commands for shell calls), thinking blocks, images, chapters, and question cards. Subagent transcripts open from their Agent call.
-- **Open items**: everything waiting on you: sessions the desktop app marked as blocked, questions Claude asked that you never answered, unfinished task lists, and suggested follow-up sessions. Mark items done to hide them.
+- **Open items**: what is left, read from your history. **On me** collects the steps Claude left for you ("What you need to do", "Still left", "To deploy"), questions you never answered, and your own notes. **Unfinished work** lists what Claude said is not built, tested or finished, plus open task lists. Tick items off as you do them; your history is never changed. If you kept talking after a list, it says so, because some of it may already be done. Lists are recognized by their headings (English, Russian and Armenian), so steps written as plain sentences are not picked up.
 - **Search**: full-text search across all conversations, optionally including tool calls and their output. Click a hit to jump to that exact message.
 - **Semantic search and Ask (optional, local)**: search by meaning instead of exact words, or ask a question and get an answer from a local model that cites your past messages. Runs through [Ollama](https://ollama.com) on your own machine, see [Semantic search](#semantic-search-and-ask).
 - **Your prompts**: every prompt you sent, newest first, across all projects.
@@ -56,7 +56,7 @@ chmod +x claude-explorer
 claude-explorer
 ```
 
-Data is read live from disk: use **Refresh** in the sidebar (or switch back to the tab) to pick up new sessions. A small index cache in `~/.cache/claude-explorer/` makes restarts fast.
+Data is read live from disk: use **Refresh** in the sidebar (or switch back to the tab) to pick up new sessions. A small index cache in `~/.cache/claude-explorer/` makes restarts fast. Your ticks and notes are kept separately in `~/.claude-explorer/checklist.json`; back that file up if you care about them.
 
 ### Command Line Options
 
